@@ -1,9 +1,15 @@
 import random
 import asyncio
 import aiosqlite
+import logging
 import time
 from datetime import datetime
 import os
+
+try:
+    from astrbot.api import logger
+except Exception:
+    logger = logging.getLogger("touchi.events")
 
 class TouchiEvents:
     """偷吃概率事件处理类"""
@@ -47,28 +53,26 @@ class TouchiEvents:
         """
         try:
             if not event_type:
-                print(f"[TouchiEvents] 事件类型为空")
+                logger.debug("[TouchiEvents] 事件类型为空")
                 return None
-                
+
             if event_type not in self.event_emoji_mapping:
-                print(f"[TouchiEvents] 未知的事件类型: {event_type}")
+                logger.debug(f"[TouchiEvents] 未知的事件类型: {event_type}")
                 return None
-            
+
             emoji_filename = self.event_emoji_mapping[event_type]
             emoji_path = os.path.join(self.biaoqing_dir, emoji_filename)
-            
+
             # 检查文件是否存在
             if os.path.exists(emoji_path):
-                print(f"[TouchiEvents] 找到事件表情文件: {event_type} -> {emoji_path}")
+                logger.debug(f"[TouchiEvents] 找到事件表情文件: {event_type} -> {emoji_path}")
                 return emoji_path
             else:
-                print(f"[TouchiEvents] 表情文件不存在: {emoji_path}")
+                logger.warning(f"[TouchiEvents] 表情文件不存在: {emoji_path}")
                 return None
-                
+
         except Exception as e:
-            print(f"[TouchiEvents] 获取事件表情路径时出错: {e}")
-            import traceback
-            traceback.print_exc()
+            logger.error(f"[TouchiEvents] 获取事件表情路径时出错: {e}")
             return None
     
     async def check_random_events(self, event, user_id, placed_items, total_value, is_menggong_active=False):
@@ -88,16 +92,20 @@ class TouchiEvents:
         # 优先检查赤枢对抗（仅在价值>=50000时）
         if self.chixiao_system and total_value >= 50000:
             rand = random.random()
-            print(f"[TouchiEvents] 赤枢对抗检查: user_id={user_id}, total_value={total_value:,}, rand={rand:.4f}, prob={self.event_probabilities['chixiao_battle']:.2f}, is_menggong_active={is_menggong_active}")
+            logger.debug(
+                f"[TouchiEvents] 赤枭对抗检查: user_id={user_id}, total_value={total_value:,}, "
+                f"rand={rand:.4f}, prob={self.event_probabilities['chixiao_battle']:.2f}, "
+                f"is_menggong_active={is_menggong_active}"
+            )
             if rand < self.event_probabilities["chixiao_battle"]:
-                print(f"[TouchiEvents] ✅ 概率检查通过，调用chixiao_system")
+                logger.debug("[TouchiEvents] 赤枭对抗概率检查通过，调用 chixiao_system")
                 # 触发赤枢对抗
                 result = await self._handle_chixiao_battle_event(event, user_id, total_value, is_menggong_active)
-                print(f"[TouchiEvents] chixiao_system返回结果: triggered={result[0]}, result_type={result[1]}")
+                logger.debug(f"[TouchiEvents] chixiao_system返回结果: triggered={result[0]}, result_type={result[1]}")
                 if result[0]:  # 如果成功触发
                     return result[0], result[1], result[2], result[3], result[4], None, None, result[5]
             else:
-                print(f"[TouchiEvents] ❌ 概率检查未通过")
+                logger.debug("[TouchiEvents] 赤枭对抗概率检查未通过")
         
         # 随机检查其他事件
         rand = random.random()
@@ -190,7 +198,7 @@ class TouchiEvents:
             return True, "broken_liutao", placed_items, total_value, event_message, emoji_path
             
         except Exception as e:
-            print(f"处理残缺刘涛事件时出错: {e}")
+            logger.error(f"处理残缺刘涛事件时出错: {e}")
             return False, None, placed_items, total_value, None, None
     
     async def _handle_genius_kick_event(self, event, user_id, placed_items, total_value):
@@ -209,7 +217,7 @@ class TouchiEvents:
             return True, "genius_kick", placed_items, 0, event_message, emoji_path
             
         except Exception as e:
-            print(f"处理天才少年踢死事件时出错: {e}")
+            logger.error(f"处理天才少年踢死事件时出错: {e}")
             return False, None, placed_items, total_value, None, None
     
     async def _handle_genius_fine_event(self, event, user_id, placed_items, total_value):
@@ -259,7 +267,7 @@ class TouchiEvents:
             return True, "genius_fine", placed_items, total_value, event_message, emoji_path
             
         except Exception as e:
-            print(f"处理天才少年追缴事件时出错: {e}")
+            logger.error(f"处理天才少年追缴事件时出错: {e}")
             return False, None, placed_items, total_value, None, None
     
     async def _handle_noob_teammate_event(self, event, user_id, placed_items, total_value):
@@ -277,7 +285,7 @@ class TouchiEvents:
             return True, "noob_teammate", placed_items, total_value, event_message, emoji_path
             
         except Exception as e:
-            print(f"处理菜b队友事件时出错: {e}")
+            logger.error(f"处理菜b队友事件时出错: {e}")
             return False, None, placed_items, total_value, None, None
     
     async def _handle_hunted_escape_event(self, event, user_id, placed_items, total_value):
@@ -322,7 +330,7 @@ class TouchiEvents:
             return True, "hunted_escape", filtered_items, filtered_value, event_message, emoji_path
             
         except Exception as e:
-            print(f"处理被追杀丢包撤离事件时出错: {e}")
+            logger.error(f"处理被追杀丢包撤离事件时出错: {e}")
             return False, None, placed_items, total_value, None, None
     
     def _extract_size_from_name(self, item_name):
@@ -362,36 +370,28 @@ class TouchiEvents:
     async def _handle_passerby_mouse_event(self, event, user_id, placed_items, total_value):
         """处理遇到路人鼠鼠事件"""
         try:
-            import os
-            import glob
-            import random
-            
-            # 获取所有金色物品
-            items_dir = os.path.join(os.path.dirname(__file__), "items")
-            gold_items = glob.glob(os.path.join(items_dir, "gold_*.png"))
-            
+            from .touchi import load_items
+
+            # 从全部物品池（items、xinwuzi、自定义物品）中筛选金色物品
+            all_items = load_items()
+            gold_items = [item for item in all_items if item.get("level") == "gold" and os.path.exists(item.get("path", ""))]
+
             if gold_items:
-                # 随机选择一个金色物品
                 selected_gold_item = random.choice(gold_items)
-                item_name = os.path.splitext(os.path.basename(selected_gold_item))[0]
-                
-                # 创建事件消息
+
                 event_message = (
                     "🐭 特殊事件触发！\n"
                     "👋 你遇到了路人鼠鼠，你们打了暗号！\n"
-                    f"🎁 ta送给了你金色物品"
+                    "🎁 ta送给了你金色物品"
                 )
-                
-                # 获取表情路径
+
                 emoji_path = self.get_event_emoji_path("passerby_mouse")
-                # 返回原始物品和价值，金色物品将在重新生成时添加
-                return True, "passerby_mouse", placed_items, total_value, event_message, selected_gold_item, emoji_path
+                return True, "passerby_mouse", placed_items, total_value, event_message, selected_gold_item["path"], emoji_path
             else:
-                # 如果没有金色物品，返回正常结果
                 return False, None, placed_items, total_value, None, None, None
-                
+
         except Exception as e:
-            print(f"处理路人鼠鼠事件时出错: {e}")
+            logger.error(f"处理路人鼠鼠事件时出错: {e}")
             return False, None, placed_items, total_value, None, None, None
     
     async def _handle_system_compensation_event(self, event, user_id, placed_items, total_value):
@@ -410,7 +410,7 @@ class TouchiEvents:
             return True, "system_compensation", placed_items, total_value, event_message, emoji_path
             
         except Exception as e:
-            print(f"处理系统补偿局事件时出错: {e}")
+            logger.error(f"处理系统补偿局事件时出错: {e}")
             return False, None, placed_items, total_value, None, None
      
     def get_event_statistics(self):
@@ -443,36 +443,42 @@ class TouchiEvents:
                 else:
                     return 1.0  # 默认倍率
         except Exception as e:
-            print(f"获取六套时间倍率时出错: {e}")
+            logger.error(f"获取六套时间倍率时出错: {e}")
             return 1.0  # 默认倍率
 
     async def _handle_chixiao_battle_event(self, event, user_id, total_value, is_menggong_active):
         """处理赤枭对抗事件"""
         if not self.chixiao_system:
-            print(f"[TouchiEvents] ❌ chixiao_system 为 None")
+            logger.debug("[TouchiEvents] chixiao_system 为 None")
             return False, None, None, 0, None, None
-        
+
         try:
-            # 检查是否存在赤枢玩家
+            # 检查是否存在赤枭玩家
             chixiao_players = await self.chixiao_system.get_all_chixiao_players()
             if not chixiao_players:
-                print(f"[TouchiEvents] ❌ 没有赤枢玩家，跳过赤枭对抗")
+                logger.debug("[TouchiEvents] 没有赤枭玩家，跳过赤枭对抗")
                 return False, None, None, 0, None, None
-            
-            print(f"[TouchiEvents] 调用 check_and_trigger_battle: user_id={user_id}, total_value={total_value:,}, is_menggong_active={is_menggong_active}, 赤枢数量={len(chixiao_players)}")
-            # 调用赤枢系统的检查方法
+
+            logger.debug(
+                f"[TouchiEvents] 调用 check_and_trigger_battle: user_id={user_id}, "
+                f"total_value={total_value:,}, is_menggong_active={is_menggong_active}, 赤枭数量={len(chixiao_players)}"
+            )
+            # 调用赤枭系统的检查方法
             triggered, result_type, chixiao_id, amount, kills = await self.chixiao_system.check_and_trigger_battle(
                 user_id, total_value, is_menggong_active
             )
-            print(f"[TouchiEvents] check_and_trigger_battle 返回: triggered={triggered}, result_type={result_type}, chixiao_id={chixiao_id}, amount={amount}, kills={kills}")
-            
+            logger.debug(
+                f"[TouchiEvents] check_and_trigger_battle 返回: triggered={triggered}, "
+                f"result_type={result_type}, chixiao_id={chixiao_id}, amount={amount}, kills={kills}"
+            )
+
             if not triggered:
-                print(f"[TouchiEvents] ❌ 赤枢系统返回未触发（可能没有满足条件的赤枢）")
+                logger.debug("[TouchiEvents] 赤枭系统返回未触发（可能没有满足条件的赤枭）")
                 return False, None, None, 0, None, None
-            
+
             # 获取赤枭对抗的表情路径
             emoji_path = self.chixiao_system.get_emoji_path(result_type)
-            
+
             # 根据结果构建消息
             if result_type == "chixiao_won":
                 event_message = (
@@ -492,14 +498,14 @@ class TouchiEvents:
                     f"💰 获得赤枭的{amount:,}哈夫币！\n"
                     f"🏆 赤枭已被击杀！"
                 )
-                # 玩家获胜：获得赤枭所有价值
+                # 玩家获胜：获得赤枭所有价值（已在 chixiao_system 中原子入账）
                 final_value = amount
             else:
                 return False, None, None, 0, None, None
-            
-            # 返回结果（注意：赤枭对抗不返回物品列表，因为价值已经改变）
+
+            # 返回结果（赤枭对抗的价值变化已在 chixiao_system 中处理）
             return True, "chixiao_battle", None, final_value, event_message, emoji_path
-            
+
         except Exception as e:
-            print(f"处理赤枭对抗事件时出错: {e}")
+            logger.error(f"处理赤枭对抗事件时出错: {e}")
             return False, None, None, 0, None, None

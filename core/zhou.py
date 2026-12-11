@@ -874,21 +874,32 @@ class ZhouGame:
             image = Image.new('RGB', self.BOARD_SIZE, (240, 248, 255))
             draw = ImageDraw.Draw(image)
             
-            # 尝试加载字体
-            try:
-                # 尝试加载支持中文的字体
-                font = ImageFont.truetype("msyh.ttc", 12)  # 微软雅黑
-                big_font = ImageFont.truetype("msyh.ttc", 16)
-                number_font = ImageFont.truetype("msyh.ttc", 10)
-            except:
+            # 尝试加载支持中文的字体（优先使用插件内置 NotoSansSC）
+            plugin_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            font_candidates = [
+                os.path.join(plugin_root, "NotoSansSC-Regular.ttf"),
+                "C:/Windows/Fonts/msyh.ttc",
+                "msyh.ttc",
+                "C:/Windows/Fonts/simhei.ttf",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+                "arial.ttf",
+            ]
+            font = big_font = number_font = None
+            for fp in font_candidates:
                 try:
-                    font = ImageFont.truetype("arial.ttf", 12)
-                    big_font = ImageFont.truetype("arial.ttf", 16)
-                    number_font = ImageFont.truetype("arial.ttf", 10)
-                except:
-                    font = ImageFont.load_default()
-                    big_font = ImageFont.load_default()
-                    number_font = ImageFont.load_default()
+                    font = ImageFont.truetype(fp, 12)
+                    big_font = ImageFont.truetype(fp, 16)
+                    number_font = ImageFont.truetype(fp, 10)
+                    break
+                except Exception:
+                    continue
+            if font is None:
+                font = ImageFont.load_default()
+                big_font = ImageFont.load_default()
+                number_font = ImageFont.load_default()
             
             # 定义物品等级对应的背景色
             level_colors = {

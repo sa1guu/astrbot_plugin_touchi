@@ -204,68 +204,43 @@ class TujianTools:
         self.db_path = db_path
         self.all_items = self._load_all_item_definitions()
 
+    def reload_items(self):
+        """刷新图鉴物品列表（包含管理员新增/修改的自定义物品）。"""
+        self.all_items = self._load_all_item_definitions()
+
     def _load_all_item_definitions(self):
+        from .touchi import load_items
+
+        loaded = load_items()
         items = []
-        valid_extensions = ['.png', '.jpg', '.jpeg', '.gif', '.bmp']
-        
-        # 定义要扫描的文件夹列表
-        directories_to_scan = [items_dir]
-        
-        # 添加 xinwuzi 文件夹到扫描列表
-        xinwuzi_dir = os.path.join(script_dir, "xinwuzi")
-        if os.path.exists(xinwuzi_dir):
-            directories_to_scan.append(xinwuzi_dir)
-        else:
-            logger.warning("图鉴工具：xinwuzi 文件夹不存在，只加载 items 文件夹的物资")
-        
-        # 扫描所有指定文件夹
-        for scan_dir in directories_to_scan:
-            if not os.path.exists(scan_dir):
-                logger.error(f"图鉴工具：文件夹 {scan_dir} 不存在！")
+        seen_base = set()
+        for entry in loaded:
+            base_name = entry.get("base_name", "")
+            if base_name in seen_base:
                 continue
-                
-            for filename in os.listdir(scan_dir):
-                file_path = os.path.join(scan_dir, filename)
-                if os.path.isfile(file_path) and any(filename.lower().endswith(ext) for ext in valid_extensions):
-                    item_name = os.path.splitext(filename)[0]
-                    parts = item_name.split('_')
-                    
-                    # 判断是否为新物资格式（等级_大小_名称_价格）
-                    if len(parts) >= 4 and parts[-1].isdigit():
-                        # 新物资格式：等级_大小_名称_价格
-                        level = parts[0].lower()
-                        size_str = parts[1]
-                        # 物品名称为除了等级、大小和价格之外的部分
-                        name_parts = parts[2:-1]
-                        # 构建基础名称（用于与数据库记录匹配）
-                        base_name = f"{level}_{size_str}_{'_'.join(name_parts)}"
-                    else:
-                        # 原有格式：等级_大小_名称
-                        if len(parts) >= 2:
-                            level = parts[0].lower()
-                            size_str = parts[1]
-                        else:
-                            level = "purple"
-                            size_str = "1x1"
-                        base_name = item_name
-                    
-                    width, height = get_size(size_str)
-                    items.append({
-                        "path": file_path,
-                        "name": item_name,
-                        "base_name": base_name,  # 添加基础名称用于匹配
-                        "level": level,
-                        "size": size_str,
-                        "grid_width": width,
-                        "grid_height": height
-                    })
-        
-        logger.info(f"图鉴工具：成功加载 {len(items)} 个物资定义（来自 {len(directories_to_scan)} 个文件夹）")
+            seen_base.add(base_name)
+            file_path = entry.get("path", "")
+            item_name = os.path.splitext(os.path.basename(file_path))[0]
+            items.append({
+                "path": file_path,
+                "name": item_name,
+                "base_name": base_name,
+                "display_name": entry.get("display_name", base_name),
+                "level": entry.get("level", "purple"),
+                "size": entry.get("size", "1x1"),
+                "grid_width": entry.get("grid_width", 1),
+                "grid_height": entry.get("grid_height", 1),
+            })
+
+        logger.info(f"图鉴工具：成功加载 {len(items)} 个物资定义（含内置与自定义物资）")
         return items
 
     async def generate_tujian(self, user_id: str):
         if not self.db_path:
             return "数据库路径未配置，无法查询图鉴。"
+
+        # 动态同步最新物品列表（包括管理员新添加的自定义物品）
+        self.all_items = self._load_all_item_definitions()
         
         records = []
         try:

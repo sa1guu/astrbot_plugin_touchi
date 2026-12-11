@@ -1,7 +1,13 @@
+import logging
 import random
 import aiosqlite
 import os
 from datetime import datetime
+
+try:
+    from astrbot.api import logger
+except Exception:
+    logger = logging.getLogger("touchi.chixiao")
 
 class ChixiaoSystem:
     """赤枭巡猎PVP系统"""
@@ -48,9 +54,9 @@ class ChixiaoSystem:
                 """)
                 
                 await db.commit()
-                print("[ChixiaoSystem] 数据库初始化成功")
+                logger.info("[ChixiaoSystem] 数据库初始化成功")
         except Exception as e:
-            print(f"[ChixiaoSystem] 初始化数据库时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 初始化数据库时出错: {e}")
     
     async def become_chixiao(self, user_id, value):
         """成为赤枭
@@ -98,7 +104,7 @@ class ChixiaoSystem:
                     return True, f"🔥 你已成为赤枭！\n⚔️ 赤枭阵营\n💰 装备价值: {value:,}\n🎯 击杀次数: 0"
                     
         except Exception as e:
-            print(f"[ChixiaoSystem] 成为赤枭时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 成为赤枭时出错: {e}")
             return False, f"❌ 成为赤枭失败: {str(e)}"
     
     async def cancel_chixiao(self, user_id):
@@ -114,16 +120,16 @@ class ChixiaoSystem:
             async with aiosqlite.connect(self.db_path) as db:
                 # 获取当前赤枭状态
                 cursor = await db.execute(
-                    "SELECT equipment_value, total_kills FROM chixiao_status WHERE user_id = ?",
+                    "SELECT is_chixiao, equipment_value, total_kills FROM chixiao_status WHERE user_id = ?",
                     (user_id,)
                 )
                 result = await cursor.fetchone()
                 
-                if not result or result[0] == 0:
+                if not result or result[0] != 1:
                     return False, "❌ 你不是赤枭"
                 
-                value = result[0]
-                kills = result[1]
+                value = result[1]
+                kills = result[2]
                 
                 # 取消赤枭状态
                 await db.execute(
@@ -135,7 +141,7 @@ class ChixiaoSystem:
                 return True, f"🛑 已取消赤枭状态\n⚔️ 赤枭阵营: 退出\n💰 装备价值: {value:,}\n🎯 总击杀次数: {kills}"
                 
         except Exception as e:
-            print(f"[ChixiaoSystem] 取消赤枭状态时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 取消赤枭状态时出错: {e}")
             return False, f"❌ 取消赤枭状态失败: {str(e)}"
     
     async def get_chixiao_info(self, user_id):
@@ -166,7 +172,7 @@ class ChixiaoSystem:
                 }
                 
         except Exception as e:
-            print(f"[ChixiaoSystem] 获取赤枭信息时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 获取赤枭信息时出错: {e}")
             return None
     
     async def get_all_chixiao_players(self):
@@ -193,7 +199,7 @@ class ChixiaoSystem:
                 return chixiao_list
                 
         except Exception as e:
-            print(f"[ChixiaoSystem] 获取赤枭列表时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 获取赤枭列表时出错: {e}")
             return []
     
     async def calculate_kill_chance(self, chixiao_value, is_menggong_active=False):
@@ -236,15 +242,15 @@ class ChixiaoSystem:
         try:
             # 触发概率检查（添加调试日志）
             random_value = random.random()
-            print(f"[ChixiaoSystem] 赤枭对抗检查 - 受害者: {victim_id}, 偷吃价值: {stolen_value}, 触发概率: {self.trigger_chance}, 随机值: {random_value}")
+            logger.debug(f"[ChixiaoSystem] 赤枭对抗检查 - 受害者: {victim_id}, 偷吃价值: {stolen_value}, 触发概率: {self.trigger_chance}, 随机值: {random_value}")
             
             if random_value > self.trigger_chance:
-                print(f"[ChixiaoSystem] 未触发赤枭对抗（随机值 > 触发概率）")
+                logger.debug("[ChixiaoSystem] 未触发赤枭对抗（随机值 > 触发概率）")
                 return False, None, None, 0, 0
             
             # 获取所有赤枭玩家
             chixiao_players = await self.get_all_chixiao_players()
-            print(f"[ChixiaoSystem] 找到 {len(chixiao_players)} 个赤枭玩家")
+            logger.debug(f"[ChixiaoSystem] 找到 {len(chixiao_players)} 个赤枭玩家")
             
             if not chixiao_players:
                 return False, None, None, 0, 0
@@ -305,6 +311,16 @@ class ChixiaoSystem:
                         "UPDATE chixiao_status SET is_chixiao = 0, equipment_value = 0 WHERE user_id = ?",
                         (chixiao_id,)
                     )
+
+                    # 将赤枭装备价值奖励到获胜玩家的仓库价值中
+                    await db.execute(
+                        "INSERT OR IGNORE INTO user_economy (user_id) VALUES (?)",
+                        (victim_id,)
+                    )
+                    await db.execute(
+                        "UPDATE user_economy SET warehouse_value = warehouse_value + ? WHERE user_id = ?",
+                        (chixao_current_value, victim_id)
+                    )
                     
                     # 记录战斗
                     await db.execute(
@@ -320,7 +336,7 @@ class ChixiaoSystem:
                 return True, "victim_won", chixiao_id, chixao_current_value, chixiao_kills
                 
         except Exception as e:
-            print(f"[ChixiaoSystem] 触发赤枭对抗时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 触发赤枭对抗时出错: {e}")
             return False, None, None, 0, 0
     
     def get_emoji_path(self, result_type):
@@ -345,11 +361,11 @@ class ChixiaoSystem:
             if os.path.exists(emoji_path):
                 return emoji_path
             else:
-                print(f"[ChixiaoSystem] 表情文件不存在: {emoji_path}")
+                logger.warning(f"[ChixiaoSystem] 表情文件不存在: {emoji_path}")
                 return None
                 
         except Exception as e:
-            print(f"[ChixiaoSystem] 获取表情路径时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 获取表情路径时出错: {e}")
             return None
     
     async def get_leaderboard(self):
@@ -376,5 +392,5 @@ class ChixiaoSystem:
                 return leaderboard
                 
         except Exception as e:
-            print(f"[ChixiaoSystem] 获取赤枭排行榜时出错: {e}")
+            logger.error(f"[ChixiaoSystem] 获取赤枭排行榜时出错: {e}")
             return []

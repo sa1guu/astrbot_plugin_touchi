@@ -4,12 +4,18 @@ import json
 import random
 import os
 import time
-import httpx
 import aiosqlite  # Import the standard SQLite library
 from astrbot.api.message_components import At, Plain, Image
 from astrbot.api import logger
 
-from .touchi import generate_safe_image, get_item_value
+from .touchi import (
+    generate_safe_image,
+    get_item_value,
+    load_items,
+    normalize_item_base_name,
+    place_items,
+    render_placed_items_output,
+)
 
 class TouchiTools:
     def __init__(self, enable_touchi=True, enable_beauty_pic=True, cd=5, db_path=None, enable_static_image=False, 
@@ -26,6 +32,8 @@ class TouchiTools:
         self.chixiao_system = chixiao_system  # 赤枭系统
         self.last_usage = {}
         self.waiting_users = {}  # 记录正在等待的用户及其结束时间
+        self._in_flight_users = set()  # 防止快速重复发“偷吃”并发穿透冷却
+        self.next_cooldown_multipliers = {}  # 下次偷吃的冷却倍率（事件触发）
         self.semaphore = asyncio.Semaphore(10)
         
         current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -58,16 +66,38 @@ class TouchiTools:
         self.nickname_cache = {}     # 缓存群成员昵称，格式: {group_id: {user_id: nickname}}
         self.cache_expire_time = {}  # 缓存过期时间
         
-        # 延迟结果存储
-        self._delayed_result = None
-        
         # 检视功能相关
         self.jianshi_dir = os.path.join(current_dir, "jianshi")
         os.makedirs(self.jianshi_dir, exist_ok=True)
+
+    @staticmethod
+    def _extract_jianshi_id(item_name: str) -> str:
+        """从物品文件名（兼容含末尾价格后缀与不含价格后缀）提取检视ID。
+
+        例如:
+          red_3x3_ecmo_2331756 -> ecmo
+          red_3x3_ecmo -> ecmo
+          red_1x1_1_4085603 -> 1
+        """
+        stem = os.path.splitext(os.path.basename(str(item_name)))[0]
+        parts = stem.split('_')
+        if len(parts) >= 4 and parts[-1].isdigit():
+            return '_'.join(parts[2:-1])
+        if len(parts) >= 3:
+            return '_'.join(parts[2:])
+        return stem
     async def _load_multiplier(self):
         """从数据库加载冷却倍率"""
+        if not self.db_path:
+            return
         try:
             async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("""
+                    CREATE TABLE IF NOT EXISTS system_config (
+                        config_key TEXT PRIMARY KEY,
+                        config_value TEXT NOT NULL
+                    )
+                """)
                 cursor = await db.execute(
                     "SELECT config_value FROM system_config WHERE config_key = 'touchi_cooldown_multiplier'"
                 )
@@ -180,16 +210,16 @@ class TouchiTools:
                 for placed in placed_items:
                     item = placed["item"]
                     item_name = os.path.splitext(os.path.basename(item["path"]))[0]
+                    item_base_name = item.get("base_name") or normalize_item_base_name(item_name)
                     item_level = item["level"]
-                    item_value = item.get("value", get_item_value(item_name))
+                    item_value = item["value"] if item.get("value") is not None else get_item_value(item_base_name)
                     total_value += item_value
                     
-                    # 提取物品的唯一标识（最后一个下划线后的部分）
-                    parts = item_name.split('_')
-                    if len(parts) >= 3:
-                        unique_id = parts[-1]  # 获取最后一部分作为唯一标识
+                    unique_id = self._extract_jianshi_id(item_name)
+                    if unique_id:
                         items_for_jianshi.append({
                             'item_name': item_name,
+                            'base_name': item_base_name,
                             'unique_id': unique_id,
                             'item_level': item_level
                         })
@@ -211,8 +241,7 @@ class TouchiTools:
                 
                 # 记录最后一次偷吃的物品（用于检视功能）
                 if items_for_jianshi:
-                    import json
-                    items_json = json.dumps(items_for_jianshi)
+                    items_json = json.dumps(items_for_jianshi, ensure_ascii=False)
                     await db.execute(
                         "INSERT OR REPLACE INTO user_last_touchi (user_id, items_json, jianshi_index) VALUES (?, ?, 0)",
                         (user_id, items_json)
@@ -236,14 +265,14 @@ class TouchiTools:
                 for placed in placed_items:
                     item = placed["item"]
                     item_name = os.path.splitext(os.path.basename(item["path"]))[0]
+                    item_base_name = item.get("base_name") or normalize_item_base_name(item_name)
                     item_level = item["level"]
                     
-                    # 提取物品的唯一标识（最后一个下划线后的部分）
-                    parts = item_name.split('_')
-                    if len(parts) >= 3:
-                        unique_id = parts[-1]  # 获取最后一部分作为唯一标识
+                    unique_id = self._extract_jianshi_id(item_name)
+                    if unique_id:
                         items_for_jianshi.append({
                             'item_name': item_name,
+                            'base_name': item_base_name,
                             'unique_id': unique_id,
                             'item_level': item_level
                         })
@@ -255,8 +284,7 @@ class TouchiTools:
                 
                 # 记录最后一次偷吃的物品（用于检视功能）
                 if items_for_jianshi:
-                    import json
-                    items_json = json.dumps(items_for_jianshi)
+                    items_json = json.dumps(items_for_jianshi, ensure_ascii=False)
                     await db.execute(
                         "INSERT OR REPLACE INTO user_last_touchi (user_id, items_json, jianshi_index) VALUES (?, ?, 0)",
                         (user_id, items_json)
@@ -323,17 +351,11 @@ class TouchiTools:
         if not self.enable_touchi:
             yield event.plain_result("盲盒功能已关闭")
             return
-            
+
         user_id = event.get_sender_id()
-        now = asyncio.get_event_loop().time()
-        
-        # 检查用户是否在自动偷吃状态，如果是则不允许手动偷吃
-        economy_data = await self.get_user_economy_data(user_id)
-        if economy_data and economy_data["auto_touchi_active"]:
-            yield event.plain_result("自动偷吃进行中，无法手动偷吃。请先关闭自动偷吃。")
-            return
-        
-        # 检查用户是否在等待状态
+        now = asyncio.get_running_loop().time()
+
+        # 先同步检查等待状态与并发锁，防止快速连续发送“偷吃”绕过冷却
         if user_id in self.waiting_users:
             end_time = self.waiting_users[user_id]
             remaining_time = end_time - now
@@ -346,92 +368,88 @@ class TouchiTools:
                     yield event.plain_result(f"鼠鼠还在偷吃中，请等待 {seconds}秒")
                 return
             else:
-                # 等待时间已过，清除等待状态
                 del self.waiting_users[user_id]
-        
-        rand_num = random.random()
-        
-        if self.enable_beauty_pic and rand_num < 0.3: 
-            async with self.semaphore:
-                try:
-                    data = await self.fetch_touchi()
-                    if data['data']:
-                        image_url = data['data'][0]['urls']['original']
-                        character = random.choice(self.character_names)
-                        
-                        chain = [
-                            At(qq=event.get_sender_id()),
-                            Plain(f"🎉 恭喜开到{character}珍藏美图："),
-                            Image.fromURL(image_url, size='small'),
-                        ]
-                        yield event.chain_result(chain)
-                    else:
-                        yield event.plain_result("没有找到图。")
-                except Exception as e:
-                    yield event.plain_result(f"获取美图时发生错误: {e}")
-        else:
-            message_template, image_name, original_wait_time = random.choice(self.safe_box_messages)
-            
-            # 添加0.6-1.4倍的时间波动
-            time_multiplier = random.uniform(0.6, 1.4)
-            actual_wait_time = (original_wait_time * time_multiplier) / self.multiplier
-            minutes = int(actual_wait_time // 60)
-            seconds = int(actual_wait_time % 60)
-            
-            # 根据时间长度动态生成时间显示
-            if minutes > 0:
-                time_display = f"{minutes}分{seconds}秒"
-            else:
-                time_display = f"{seconds}秒"
-            
-            # 替换消息模板中的时间占位符
-            message = message_template.replace("(预计{}min)", f"(预计{time_display})")
-            
-            # 将时间倍率传递给后续处理，用于影响爆率
-            setattr(event, '_time_multiplier', time_multiplier)
-            
-            # 处理图片名称，如果是列表则随机选择一个
-            if isinstance(image_name, list):
-                selected_image = random.choice(image_name)
-            else:
-                selected_image = image_name
-            
-            image_path = os.path.join(self.biaoqing_dir, selected_image)
-            
-            if not os.path.exists(image_path):
-                logger.warning(f"表情图片不存在: {image_path}")
-                yield event.plain_result(message)
-            else:
-                chain = [
-                    Plain(message),
-                    Image.fromFileSystem(image_path)
-                ]
-                yield event.chain_result(chain)
-            
-            # 记录用户等待结束时间
-            self.waiting_users[user_id] = now + actual_wait_time
-            
-            # 创建后台任务并等待结果
-            task = asyncio.create_task(self.send_delayed_safe_box(event, actual_wait_time, user_id, time_multiplier=time_multiplier))
-            
-            # 等待后台任务完成
-            await task
-            
-            # 在get_touchi方法的最后部分，修改消息发送逻辑：
 
-            # 检查是否有延迟结果需要发送
-            if hasattr(self, '_delayed_result') and self._delayed_result:
-                result = self._delayed_result
-                self._delayed_result = None  # 清除结果
-                
-                # 如果有事件触发，先发送事件消息
-                if hasattr(self, '_delayed_event_message') and self._delayed_event_message:
-                    yield event.chain_result(self._delayed_event_message)
-                    self._delayed_event_message = None  # 清除事件消息
-    
-                # 发送偷吃结果
-                if result['success']:
-                    if result['image_path']:
+        if user_id in self._in_flight_users:
+            yield event.plain_result("鼠鼠还在偷吃中，请勿重复发送指令~")
+            return
+
+        # 立即占位，避免在首个 await/yield 切换协程期间被重复触发
+        self._in_flight_users.add(user_id)
+        try:
+            # 检查用户是否在自动偷吃状态，如果是则不允许手动偷吃
+            economy_data = await self.get_user_economy_data(user_id)
+            if economy_data and economy_data["auto_touchi_active"]:
+                yield event.plain_result("自动偷吃进行中，无法手动偷吃。请先关闭自动偷吃。")
+                return
+
+            rand_num = random.random()
+
+            if self.enable_beauty_pic and rand_num < 0.3:
+                async with self.semaphore:
+                    try:
+                        data = await self.fetch_touchi()
+                        if data['data']:
+                            image_url = data['data'][0]['urls']['original']
+                            character = random.choice(self.character_names)
+
+                            chain = [
+                                At(qq=event.get_sender_id()),
+                                Plain(f"🎉 恭喜开到{character}珍藏美图："),
+                                Image.fromURL(image_url, size='small'),
+                            ]
+                            yield event.chain_result(chain)
+                        else:
+                            yield event.plain_result("没有找到图。")
+                    except Exception as e:
+                        yield event.plain_result(f"获取美图时发生错误: {e}")
+            else:
+                message_template, image_name, original_wait_time = random.choice(self.safe_box_messages)
+
+                # 添加0.6-1.4倍的时间波动，并应用上次事件带来的下次冷却倍率
+                time_multiplier = random.uniform(0.6, 1.4)
+                event_cd_multiplier = self.next_cooldown_multipliers.pop(user_id, 1.0)
+                actual_wait_time = max(1.0, (original_wait_time * time_multiplier * event_cd_multiplier) / self.multiplier)
+                minutes = int(actual_wait_time // 60)
+                seconds = int(actual_wait_time % 60)
+
+                if minutes > 0:
+                    time_display = f"{minutes}分{seconds}秒"
+                else:
+                    time_display = f"{seconds}秒"
+
+                message = message_template.replace("(预计{}min)", f"(预计{time_display})")
+                setattr(event, '_time_multiplier', time_multiplier)
+
+                selected_image = random.choice(image_name) if isinstance(image_name, list) else image_name
+                image_path = os.path.join(self.biaoqing_dir, selected_image)
+
+                # 在 yield 之前先记录等待结束时间，确保并发消息立刻看到剩余冷却
+                self.waiting_users[user_id] = asyncio.get_running_loop().time() + actual_wait_time
+
+                if not os.path.exists(image_path):
+                    logger.warning(f"表情图片不存在: {image_path}")
+                    yield event.plain_result(message)
+                else:
+                    chain = [
+                        Plain(message),
+                        Image.fromFileSystem(image_path)
+                    ]
+                    yield event.chain_result(chain)
+
+                # 等待延迟开箱并返回独立的结果对象（避免多用户共享实例属性互相覆盖）
+                result, event_chain = await self.send_delayed_safe_box(
+                    event, actual_wait_time, user_id, time_multiplier=time_multiplier
+                )
+
+                # 将本次结果挂载到当前 event 上，供 main.py 后续检查洲了个洲等触发
+                setattr(event, "_touchi_result", result)
+
+                if event_chain:
+                    yield event.chain_result(event_chain)
+
+                if result:
+                    if result.get('success') and result.get('image_path'):
                         chain = [
                             At(qq=event.get_sender_id()),
                             Plain(f"\n{result['message']}"),
@@ -444,491 +462,306 @@ class TouchiTools:
                             Plain(f"\n{result['message']}")
                         ]
                         yield event.chain_result(chain)
-                else:
-                    chain = [
-                        At(qq=event.get_sender_id()),
-                        Plain(f"\n{result['message']}")
-                    ]
-                    yield event.chain_result(chain)
+        finally:
+            self._in_flight_users.discard(user_id)
+            self.waiting_users.pop(user_id, None)
 
     async def send_delayed_safe_box(self, event, wait_time, user_id=None, menggong_mode=False, time_multiplier=1.0):
-        """异步生成保险箱图片，发送并记录到数据库"""
+        """异步生成保险箱图片，记录到数据库，并返回 (result_dict, event_chain)。"""
+        event_chain = None
         try:
             await asyncio.sleep(wait_time)
-            
+
             if user_id is None:
                 user_id = event.get_sender_id()
-            
-            # 清除等待状态
-            if user_id in self.waiting_users:
-                del self.waiting_users[user_id]
+
             economy_data = await self.get_user_economy_data(user_id)
             if not economy_data:
-                # 这是后台任务，无法使用yield，直接返回
-                return
-            
+                return {
+                    'success': False,
+                    'message': "🎁获取用户数据失败，请重试！",
+                    'image_path': None,
+                    'has_event': False,
+                    'zhou_triggered': False,
+                }, None
+
             # 检查猛攻状态
             current_time = int(time.time())
             if economy_data["menggong_active"] and current_time < economy_data["menggong_end_time"]:
                 menggong_mode = True
-            
+
             loop = asyncio.get_running_loop()
-             
-            # 默认使用用户当前的格子大小
             used_grid_size = economy_data["grid_size"]
-            
-            # 检查是否需要使用特殊模式（系统补偿局事件使用六套模式概率）
-            use_menggong_probability = menggong_mode
-            
-            # 传递自定义概率参数
+
             custom_normal = self.normal_mode_drop_rates if self.experimental_custom_drop_rates else None
             custom_menggong = self.menggong_mode_drop_rates if self.experimental_custom_drop_rates else None
-            
+
             safe_image_path, placed_items = await loop.run_in_executor(
-                None, generate_safe_image, use_menggong_probability, used_grid_size, time_multiplier, 0.7, False, self.enable_static_image,
-                custom_normal, custom_menggong
+                None,
+                generate_safe_image,
+                menggong_mode,
+                used_grid_size,
+                time_multiplier,
+                0.7,
+                False,
+                self.enable_static_image,
+                custom_normal,
+                custom_menggong,
             )
-            
-            if safe_image_path and os.path.exists(safe_image_path):
-                # 计算总价值
-                total_value = sum(item["item"].get("value", get_item_value(
-                    os.path.splitext(os.path.basename(item["item"]["path"]))[0]
-                )) for item in placed_items)
-                
+
+            if not safe_image_path or not os.path.exists(safe_image_path):
+                return {
+                    'success': False,
+                    'message': "🎁图片生成失败了，请检查物品资源目录！",
+                    'image_path': None,
+                    'has_event': False,
+                    'zhou_triggered': False,
+                }, None
+
+            total_value = sum(
+                item["item"]["value"] if item["item"].get("value") is not None else get_item_value(
+                    item["item"].get("base_name") or os.path.splitext(os.path.basename(item["item"]["path"]))[0]
+                )
+                for item in placed_items
+            )
+
             # 检查概率事件（传递猛攻状态）
-            event_triggered, event_type, final_items, final_value, event_message, cooldown_multiplier, golden_item_path, event_emoji_path = await self.events.check_random_events(
+            (
+                event_triggered,
+                event_type,
+                final_items,
+                final_value,
+                event_message,
+                cooldown_multiplier,
+                golden_item_path,
+                event_emoji_path,
+            ) = await self.events.check_random_events(
                 event, user_id, placed_items, total_value, is_menggong_active=menggong_mode
             )
-            # 如果触发事件，先发送事件消息
+
             if event_triggered and event_message:
-                # 发送事件消息（文字+表情）
-                event_chain = []
-                event_chain.append(At(qq=event.get_sender_id()))
-                event_chain.append(Plain(f"\n{event_message}"))
-                
+                event_chain = [
+                    At(qq=event.get_sender_id()),
+                    Plain(f"\n{event_message}"),
+                ]
                 if event_emoji_path and os.path.exists(event_emoji_path):
                     event_chain.append(Image.fromFileSystem(event_emoji_path))
-                
-                # 保存事件消息到延迟结果
-                self._delayed_event_message = event_chain
-                
-                # 如果触发系统补偿局事件，需要重新生成图片使用六套模式概率
-                if event_triggered and event_type == "system_compensation":
-                    # 重新生成图片，使用六套模式概率
-                    custom_menggong = self.menggong_mode_drop_rates if self.experimental_custom_drop_rates else None
+
+                # 系统补偿局：使用六套模式概率重新生成
+                if event_type == "system_compensation":
                     safe_image_path, placed_items = await loop.run_in_executor(
-                        None, generate_safe_image, True, used_grid_size, time_multiplier, 0.7, False, self.enable_static_image,
-                        None, custom_menggong
+                        None,
+                        generate_safe_image,
+                        True,
+                        used_grid_size,
+                        time_multiplier,
+                        0.7,
+                        False,
+                        self.enable_static_image,
+                        None,
+                        custom_menggong,
                     )
-                    
-                    # 重新计算总价值
-                    final_value = sum(item["item"].get("value", get_item_value(
-                        os.path.splitext(os.path.basename(item["item"]["path"]))[0]
-                    )) for item in placed_items)
                     final_items = placed_items
-                
-                # 如果触发丢包撤离事件，需要重新生成图片只显示小物品
-                elif event_triggered and event_type == "hunted_escape":
-                    # 使用过滤后的物品重新生成图片
+                    final_value = sum(
+                        item["item"]["value"] if item["item"].get("value") is not None else get_item_value(
+                            item["item"].get("base_name") or os.path.splitext(os.path.basename(item["item"]["path"]))[0]
+                        )
+                        for item in final_items
+                    )
+
+                # 丢包撤离：使用过滤后的小尺寸物品重新生成图片
+                elif event_type == "hunted_escape":
                     def generate_with_filtered_items():
-                        from .touchi import load_items, create_safe_layout, render_safe_layout_gif, get_highest_level, load_expressions
-                        from PIL import Image
-                        import os
-                        from datetime import datetime
-        
-                        # 加载所有可用物品
                         all_items = load_items()
                         if not all_items:
                             return None, []
-        
-                        # 创建包含过滤后物品的特定物品列表
+                        by_path = {os.path.abspath(it["path"]): it for it in all_items}
+                        by_base = {it["base_name"]: it for it in all_items}
                         specific_items = []
-        
-                        # 添加过滤后的物品
-                        for filtered_item in final_items:
-                            item_name = filtered_item["item"]["base_name"]
-                            item_level = filtered_item["item"]["level"]
-                            for item in all_items:
-                                if item["base_name"] == item_name and item["level"] == item_level:
-                                    specific_items.append(item)
-                                    break
-        
-                        # 使用当前格子大小重新布局
-                        from .touchi import place_items
-                        placed_items_new = place_items(specific_items, used_grid_size, used_grid_size, used_grid_size)
-                        
-                        # 生成图片 - 修复返回值接收
-                        result = render_safe_layout_gif(placed_items_new, 0, 0, used_grid_size, used_grid_size, used_grid_size)
-                        if not result or not result[0]:
-                            return None, []
-
-                        # 正确接收返回值：frames 和 total_frames
-                        safe_frames, total_frames = result
-        
-                        # 加载表情图片
-                        expressions = load_expressions()
-                        if not expressions:
-                            return None, []
-        
-                        highest_level = get_highest_level(placed_items_new)
-                        eating_path = expressions.get("eating")
-                        expression_map = {"gold": "happy", "red": "eat"}
-                        final_expression = expression_map.get(highest_level, "cry")
-                        final_expr_path = expressions.get(final_expression)
-        
-                        if not eating_path or not final_expr_path:
-                            return None, []
-        
-                        # 生成最终图片
-                        expression_size = used_grid_size * 100
-        
-                        # 加载eating.gif帧
-                        eating_frames = []
-                        with Image.open(eating_path) as eating_gif:
-                            for frame_idx in range(eating_gif.n_frames):
-                                eating_gif.seek(frame_idx)
-                                eating_frame = eating_gif.convert("RGBA")
-                                eating_frame = eating_frame.resize((expression_size, expression_size), Image.LANCZOS)
-                                eating_frames.append(eating_frame.copy())
-        
-                        # 加载最终表情
-                        with Image.open(final_expr_path).convert("RGBA") as final_expr_img:
-                            final_expr_img = final_expr_img.resize((expression_size, expression_size), Image.LANCZOS)
-                            
-                            # 生成最终帧
-                            final_frames = []
-                            for frame_idx, safe_frame in enumerate(safe_frames):
-                                # 修复：检查 safe_frame 是否是列表，如果是则取第一帧
-                                if isinstance(safe_frame, list):
-                                    if safe_frame:
-                                        safe_frame = safe_frame[0]
-                                    else:
-                                        continue
-                
-                                final_img = Image.new("RGB", (expression_size + safe_frame.width, safe_frame.height), (50, 50, 50))
-                                
-                                if frame_idx == 0:
-                                    current_expr = final_expr_img
-                                else:
-                                    eating_frame_idx = (frame_idx - 1) % len(eating_frames)
-                                    current_expr = eating_frames[eating_frame_idx]
-                
-                                if current_expr.mode == 'RGBA':
-                                    final_img.paste(current_expr, (0, 0), current_expr)
-                                else:
-                                    final_img.paste(current_expr, (0, 0))
-                
-                                final_img.paste(safe_frame, (expression_size, 0))
-                
-                                # 应用缩放
-                                new_width = int(final_img.width * 0.7)
-                                new_height = int(final_img.height * 0.7)
-                                final_img = final_img.resize((new_width, new_height), Image.LANCZOS)
-                
-                                final_frames.append(final_img)
-        
-                        # 保存GIF
-                        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-                        from .touchi import output_dir
-                        output_path = os.path.join(output_dir, f"safe_{timestamp}.gif")
-        
-                        if final_frames:
-                            final_frames[0].save(
-                                output_path,
-                                save_all=True,
-                                append_images=final_frames[1:],
-                                duration=150,
-                                loop=0
+                        for filtered_item in (final_items or []):
+                            it_data = filtered_item["item"]
+                            matched = (
+                                by_path.get(os.path.abspath(it_data.get("path", "")))
+                                or by_base.get(it_data.get("base_name", ""))
+                                or it_data
                             )
-                            return output_path, placed_items_new
-                        else:
-                            return None, placed_items_new
-    
+                            specific_items.append(matched)
+                        placed_items_new = place_items(specific_items, used_grid_size, used_grid_size, used_grid_size)
+                        return render_placed_items_output(
+                            placed_items_new,
+                            grid_size=used_grid_size,
+                            gif_scale=0.7,
+                            optimize_size=False,
+                            enable_static_image=self.enable_static_image,
+                        )
+
                     try:
-                        safe_image_path, placed_items = await loop.run_in_executor(None, generate_with_filtered_items)
+                        regen_path, regen_items = await loop.run_in_executor(None, generate_with_filtered_items)
+                        if regen_path and os.path.exists(regen_path):
+                            safe_image_path = regen_path
+                            final_items = regen_items
+                            final_value = sum(p["item"].get("value", 0) for p in final_items)
                     except Exception as e:
                         logger.error(f"重新生成丢包撤离事件图片时出错: {e}")
-                        # 如果重新生成失败，使用原始图片
-                        pass
 
-                # 如果路人鼠鼠事件触发且有金色物品，添加金色物品并重新生成图片
-                if golden_item_path and event_type == "passerby_mouse":
-                    # 添加金色物品到物品列表开头，使用正确的格式
-                    golden_item_name = os.path.splitext(os.path.basename(golden_item_path))[0]
-                    golden_item = {
-                        "item": {
-                            "name": golden_item_name,
-                            "path": golden_item_path,
-                            "level": "gold",
-                            "base_name": golden_item_name.split('_', 2)[-1] if '_' in golden_item_name else golden_item_name,
-                            "value": 0  # 临时值，会在后面重新计算
-                        }
-                    }
-                    # 将金色物品添加到final_items开头
-                    final_items.insert(0, golden_item)
-                    
-                    # 使用最大格子重新生成图片，创建一个特殊的生成函数
+                # 路人鼠鼠：赠送金色物品并在 7x7 格子中重新布局和渲染
+                elif golden_item_path and event_type == "passerby_mouse":
                     def generate_with_specific_items():
-                        from .touchi import load_items, create_safe_layout, render_safe_layout_gif, get_highest_level, load_expressions
-                        from PIL import Image
-                        import os
-                        from datetime import datetime
-        
-                        # 加载所有可用物品
                         all_items = load_items()
                         if not all_items:
                             return None, []
-        
-                        # 创建包含金色物品的特定物品列表
-                        specific_items = []
-        
-                        # 添加金色物品
-                        golden_item_name = os.path.splitext(os.path.basename(golden_item_path))[0]
-                        for item in all_items:
-                            if item["base_name"] == golden_item_name and item["level"] == "gold":
-                                specific_items.append(item)
-                                break
-        
-                        # 添加其他已放置的物品
-                        for placed_item in placed_items:
-                            item_name = placed_item["item"]["base_name"]
-                            item_level = placed_item["item"]["level"]
-                            for item in all_items:
-                                if item["base_name"] == item_name and item["level"] == item_level:
-                                    specific_items.append(item)
-                                    break
-        
-                        # 使用最大格子(7x7)重新布局
-                        from .touchi import place_items
-                        placed_items_new = place_items(specific_items, 7, 7, 7)
-        
-                        # 生成图片
-                        result = render_safe_layout_gif(placed_items_new, 0, 0, 7, 7, 7)
-                        if not result or not result[0]:
-                            return None, []
+                        by_path = {os.path.abspath(it["path"]): it for it in all_items}
+                        by_base = {it["base_name"]: it for it in all_items}
 
-                        # 正确接收返回值：frames 和 total_frames
-                        safe_frames, total_frames = result
-        
-                        # 加载表情图片
-                        expressions = load_expressions()
-                        if not expressions:
-                            return None, []
-        
-                        highest_level = get_highest_level(placed_items_new)
-                        eating_path = expressions.get("eating")
-                        expression_map = {"gold": "happy", "red": "eat"}
-                        final_expression = expression_map.get(highest_level, "cry")
-                        final_expr_path = expressions.get(final_expression)
-        
-                        if not eating_path or not final_expr_path:
-                            return None, []
-        
-                        # 生成最终图片
-                        expression_size = 7 * 100  # 7x7格子
-        
-                        # 加载eating.gif帧
-                        eating_frames = []
-                        with Image.open(eating_path) as eating_gif:
-                            for frame_idx in range(eating_gif.n_frames):
-                                eating_gif.seek(frame_idx)
-                                eating_frame = eating_gif.convert("RGBA")
-                                eating_frame = eating_frame.resize((expression_size, expression_size), Image.LANCZOS)
-                                eating_frames.append(eating_frame.copy())
-                       
-                        # 加载最终表情
-                        with Image.open(final_expr_path).convert("RGBA") as final_expr_img:
-                            final_expr_img = final_expr_img.resize((expression_size, expression_size), Image.LANCZOS)
-                            
-                            # 生成最终帧
-                            final_frames = []
-                            for frame_idx, safe_frame in enumerate(safe_frames):
-                                # 修复：检查 safe_frame 是否是列表，如果是则取第一帧
-                                if isinstance(safe_frame, list):
-                                    if safe_frame:
-                                        safe_frame = safe_frame[0]
-                                    else:
-                                        continue
-                
-                                final_img = Image.new("RGB", (expression_size + safe_frame.width, safe_frame.height), (50, 50, 50))
-                                
-                                if frame_idx == 0:
-                                    current_expr = final_expr_img
-                                else:
-                                    eating_frame_idx = (frame_idx - 1) % len(eating_frames)
-                                    current_expr = eating_frames[eating_frame_idx]
-                
-                                if current_expr.mode == 'RGBA':
-                                    final_img.paste(current_expr, (0, 0), current_expr)
-                                else:
-                                    final_img.paste(current_expr, (0, 0))
-                                
-                                final_img.paste(safe_frame, (expression_size, 0))
-                                
-                                # 应用缩放
-                                new_width = int(final_img.width * 0.7)
-                                new_height = int(final_img.height * 0.7)
-                                final_img = final_img.resize((new_width, new_height), Image.LANCZOS)
-                                
-                                final_frames.append(final_img)
-        
-                        # 保存GIF
-                        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-                        from .touchi import output_dir
-                        output_path = os.path.join(output_dir, f"safe_{timestamp}.gif")
-                        
-                        if final_frames:
-                            final_frames[0].save(
-                                output_path,
-                                save_all=True,
-                                append_images=final_frames[1:],
-                                duration=150,
-                                loop=0
+                        specific_items = []
+                        gold_norm = normalize_item_base_name(golden_item_path)
+                        gold_match = (
+                            by_path.get(os.path.abspath(golden_item_path))
+                            or by_base.get(gold_norm)
+                        )
+                        if gold_match:
+                            specific_items.append(gold_match)
+
+                        for placed_item in placed_items:
+                            it_data = placed_item["item"]
+                            matched = (
+                                by_path.get(os.path.abspath(it_data.get("path", "")))
+                                or by_base.get(it_data.get("base_name", ""))
+                                or it_data
                             )
-                            return output_path, placed_items_new
-                        else:
-                            return None, placed_items_new
-    
+                            specific_items.append(matched)
+
+                        placed_items_new = place_items(specific_items, 7, 7, 7)
+                        # 确保赠送的金色物品必然被放入 7x7 格子
+                        if gold_match and not any(
+                            os.path.abspath(p["item"]["path"]) == os.path.abspath(gold_match["path"])
+                            for p in placed_items_new
+                        ):
+                            placed_items_new = place_items([gold_match], 7, 7, 7) + placed_items_new
+
+                        return render_placed_items_output(
+                            placed_items_new,
+                            grid_size=7,
+                            gif_scale=0.7,
+                            optimize_size=False,
+                            enable_static_image=self.enable_static_image,
+                        )
+
                     try:
-                        safe_image_path, placed_items = await loop.run_in_executor(None, generate_with_specific_items)
+                        regen_path, regen_items = await loop.run_in_executor(None, generate_with_specific_items)
+                        if regen_path and os.path.exists(regen_path) and regen_items:
+                            safe_image_path = regen_path
+                            final_items = regen_items
+                        else:
+                            # 即使重新渲染失败，也把金色物品计入结算
+                            gold_norm = normalize_item_base_name(golden_item_path)
+                            gold_val = get_item_value(gold_norm)
+                            final_items = list(final_items or [])
+                            final_items.insert(0, {
+                                "item": {
+                                    "path": golden_item_path,
+                                    "level": "gold",
+                                    "base_name": gold_norm,
+                                    "value": gold_val,
+                                }
+                            })
                     except Exception as e:
                         logger.error(f"重新生成路人鼠鼠事件图片时出错: {e}")
-                        # 如果重新生成失败，使用原始图片
-                        pass
-    
-                    # 重新计算总价值（包含金色物品）
-                    final_value = 0
-                    for item in final_items:
-                        if "item" in item:
-                            # 标准格式的物品
-                            item_data = item["item"]
-                            item_name = os.path.splitext(os.path.basename(item_data["path"]))[0]
-                            item_value = item_data.get("value", get_item_value(item_name))
-                        else:
-                            # 兼容旧格式
-                            item_name = os.path.splitext(os.path.basename(item.get("image_path", item.get("path", ""))))[0]
-                            item_value = item.get("value", get_item_value(item_name))
-                        final_value += item_value
-                
-                # 根据事件结果决定是否添加物品到收藏
-                    if not event_triggered or event_type == "genius_fine":
-                        # 追缴事件：只添加物品到收藏，不更新仓库价值（价值已在事件中计算）
-                        await self.add_items_to_collection_without_value_update(user_id, final_items)
-                    elif not event_triggered or event_type != "genius_kick":
-                        # 正常情况或非踢死事件：添加物品到收藏并更新仓库价值
-                        await self.add_items_to_collection(user_id, final_items)
-                    # 踢死事件：物品已在事件处理中被清空，不添加到收藏
-                
-                # 处理冷却时间倍率（菜b队友事件和系统补偿局事件）
+
+                    final_value = sum(
+                        p["item"]["value"] if p["item"].get("value") is not None else get_item_value(
+                            p["item"].get("base_name") or os.path.splitext(os.path.basename(p["item"]["path"]))[0]
+                        )
+                        for p in (final_items or [])
+                    )
+
+                # 修复：将入库逻辑移出 passerby_mouse 分支，使所有事件都能正确结算仓库价值与图鉴
+                if event_type == "genius_fine":
+                    await self.add_items_to_collection_without_value_update(user_id, final_items)
+                elif event_type in ("genius_kick", "chixiao_battle"):
+                    # genius_kick 不计入仓库；chixiao_battle 的价值变动已在 chixiao_system 中原子结算
+                    pass
+                else:
+                    await self.add_items_to_collection(user_id, final_items)
+
+                # 应用下次偷吃冷却时间倍率（菜b队友 2.0x / 系统补偿局 0.5x）
                 if cooldown_multiplier and cooldown_multiplier != 1.0:
-                    # 应用冷却时间倍率到下次偷吃
-                    if user_id in self.waiting_users:
-                        current_end_time = self.waiting_users[user_id]
-                        current_time = asyncio.get_event_loop().time()
-                        remaining_time = max(0, current_end_time - current_time)
-                        
-                        if cooldown_multiplier > 1.0:
-                            # 延长剩余等待时间（菜b队友事件）
-                            additional_time = remaining_time * (cooldown_multiplier - 1.0)
-                            self.waiting_users[user_id] = current_end_time + additional_time
-                        elif cooldown_multiplier < 1.0:
-                            # 减少剩余等待时间（系统补偿局事件）
-                            reduction_time = remaining_time * (1.0 - cooldown_multiplier)
-                            self.waiting_users[user_id] = current_end_time - reduction_time
-                
-                # 构建基础消息
+                    self.next_cooldown_multipliers[user_id] = cooldown_multiplier
+
                 message = "鼠鼠偷吃到了" if not menggong_mode else "鼠鼠猛攻获得了"
                 base_message = f"{message}\n总价值: {final_value:,}"
-                
-                
-                # 检查是否触发洲了个洲游戏
+
                 zhou_triggered = False
                 zhou_message = ""
-                if random.random() < 0.02:  # 2%概率
+                if random.random() < 0.02:
                     zhou_triggered = True
                     zhou_message = "\n\n🎮 特殊事件触发！洲了个洲游戏开始！\n💰 游戏获胜可获得100万哈夫币奖励！\n📝 使用 '洲了个洲' 指令开始游戏"
-                    
-                    # 记录触发事件到数据库（用于后续奖励发放）
-                    try:
-                        async with aiosqlite.connect(self.db_path) as db:
-                            # 创建洲游戏触发记录表（如果不存在）
-                            await db.execute("""
-                                CREATE TABLE IF NOT EXISTS zhou_trigger_events (
-                                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                                    user_id TEXT NOT NULL,
-                                    trigger_time INTEGER NOT NULL,
-                                    reward_claimed INTEGER DEFAULT 0
-                                )
-                            """)
-                            
-                            # 记录触发事件
-                            await db.execute(
-                                "INSERT INTO zhou_trigger_events (user_id, trigger_time) VALUES (?, ?)",
-                                (user_id, int(time.time()))
-                            )
-                            await db.commit()
-                    except Exception as e:
-                        logger.error(f"记录洲游戏触发事件时出错: {e}")
-                
-                # 构建最终消息
+                    await self._record_zhou_trigger(user_id)
+
                 final_message = base_message
-                if event_triggered:
-                    # 如果有赤枢对抗事件，消息已经在事件中发送了，不需要额外添加
-                    if event_type == "chixiao_battle":
-                        # 赤枢对抗：物品已添加到收藏（价值为0），不需要额外处理
-                        pass
-                    else:
-                        final_message += f"\n{event_message}"
-                
+                if event_type != "chixiao_battle":
+                    final_message += f"\n{event_message}"
                 if zhou_triggered:
                     final_message += zhou_message
-                
-                # 发送消息和图片 - 后台任务无法使用yield，需要通过其他方式发送
-                # 将结果保存，让调用方处理发送
-                self._delayed_result = {
-                'success': True,
-                'message': final_message,
-                'image_path': safe_image_path if safe_image_path and os.path.exists(safe_image_path) else None,
-                'combined': True,
-                'zhou_triggered': zhou_triggered,
-                'has_event': event_triggered  # 标记是否有事件触发
-            }
+
+                return {
+                    'success': True,
+                    'message': final_message,
+                    'image_path': safe_image_path if safe_image_path and os.path.exists(safe_image_path) else None,
+                    'combined': True,
+                    'zhou_triggered': zhou_triggered,
+                    'has_event': True,
+                }, event_chain
+
             else:
-               # 无事件：自己拼消息
-               prefix = "鼠鼠猛攻获得了" if menggong_mode else "鼠鼠偷吃到了"
-               final_message = f"{prefix}\n总价值: {final_value:,}"
+                prefix = "鼠鼠猛攻获得了" if menggong_mode else "鼠鼠偷吃到了"
+                final_message = f"{prefix}\n总价值: {final_value:,}"
 
-               # 🔧 修复：确保无事件时也更新仓库价值
-               await self.add_items_to_collection(user_id, placed_items)
+                await self.add_items_to_collection(user_id, placed_items)
 
-               # 洲了个洲彩蛋（2%概率）
-               if random.random() < 0.02:
-                   final_message += "\n\n🎮 特殊事件触发！洲了个洲游戏开始！\n💰 游戏获胜可获得100万哈夫币奖励！\n📝 使用 '洲了个洲' 指令开始游戏"
-                   try:
-                       async with aiosqlite.connect(self.db_path) as db:
-                           await db.execute(
-                               "INSERT INTO zhou_trigger_events (user_id, trigger_time) VALUES (?, ?)",
-                               (user_id, int(time.time()))
-                           )
-                           await db.commit()
-                   except Exception as e:
-                       logger.error(f"记录洲游戏触发事件时出错: {e}")
+                zhou_triggered = False
+                if random.random() < 0.02:
+                    zhou_triggered = True
+                    final_message += "\n\n🎮 特殊事件触发！洲了个洲游戏开始！\n💰 游戏获胜可获得100万哈夫币奖励！\n📝 使用 '洲了个洲' 指令开始游戏"
+                    await self._record_zhou_trigger(user_id)
 
-               self._delayed_result = {
-                   'success': True,
-                   'message': final_message,
-                   'image_path': safe_image_path if safe_image_path and os.path.exists(safe_image_path) else None,
-                   'has_event': False
-               }
-                
+                return {
+                    'success': True,
+                    'message': final_message,
+                    'image_path': safe_image_path if safe_image_path and os.path.exists(safe_image_path) else None,
+                    'has_event': False,
+                    'zhou_triggered': zhou_triggered,
+                }, None
+
         except Exception as e:
             logger.error(f"执行偷吃代码或发送结果时出错: {e}")
-            self._delayed_result = {
-            'success': False,
-            'message': "🎁打开时出了点问题！",
-            'image_path': None,
-            'has_event': False
-            }
+            return {
+                'success': False,
+                'message': "🎁打开时出了点问题！",
+                'image_path': None,
+                'has_event': False,
+                'zhou_triggered': False,
+            }, event_chain
+
+    async def _record_zhou_trigger(self, user_id):
+        """记录洲了个洲触发事件到数据库"""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute("""
+                    CREATE TABLE IF NOT EXISTS zhou_trigger_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id TEXT NOT NULL,
+                        trigger_time INTEGER NOT NULL,
+                        reward_claimed INTEGER DEFAULT 0
+                    )
+                """)
+                await db.execute(
+                    "INSERT INTO zhou_trigger_events (user_id, trigger_time) VALUES (?, ?)",
+                    (user_id, int(time.time()))
+                )
+                await db.commit()
+        except Exception as e:
+            logger.error(f"记录洲游戏触发事件时出错: {e}")
 
     async def menggong_attack(self, event, custom_duration=None):
         """六套猛攻功能"""
@@ -1508,62 +1341,89 @@ class TouchiTools:
             logger.error(f"设置特勤处基础等级时出错: {e}")
             return f"❌ 设置失败: {str(e)}"
     
+    def _build_jianshi_index(self):
+        """扫描 jianshi 目录（含子目录）并建立大小写无关的索引，兼容 Docker/Linux。"""
+        index = {}
+        valid_exts = ('.gif', '.webp', '.png', '.jpg', '.jpeg')
+        if not os.path.isdir(self.jianshi_dir):
+            return index
+        for root, _dirs, files in os.walk(self.jianshi_dir):
+            for filename in files:
+                lower_name = filename.lower()
+                if not lower_name.endswith(valid_exts):
+                    continue
+                stem_lower = os.path.splitext(lower_name)[0]
+                full_path = os.path.join(root, filename)
+                # 优先保留 .gif，其次其他图片格式
+                if stem_lower not in index or lower_name.endswith('.gif'):
+                    index[stem_lower] = full_path
+        return index
+
     async def jianshi_items(self, event):
         """检视最后一次偷吃的物品"""
         user_id = event.get_sender_id()
-        
+
         try:
             async with aiosqlite.connect(self.db_path) as db:
-                # 获取用户最后一次偷吃的物品记录
                 cursor = await db.execute(
                     "SELECT items_json, jianshi_index FROM user_last_touchi WHERE user_id = ?",
                     (user_id,)
                 )
                 result = await cursor.fetchone()
-                
+
                 if not result:
                     yield event.plain_result("🐭 你还没有偷吃过任何物品，无法检视")
                     return
-                
+
                 items_json, current_index = result
-                import json
                 items_list = json.loads(items_json)
-                
+
                 if not items_list:
                     yield event.plain_result("🐭 没有可检视的物品或检视资源没有完整下载")
                     return
-                
-                # 筛选出有对应检视gif的物品
+
+                jianshi_index = self._build_jianshi_index()
+
+                # 筛选出有对应检视资源的物品（兼容旧库记录、大小写差异、嵌套目录）
                 jianshi_items = []
                 for item in items_list:
-                    unique_id = item['unique_id']
-                    gif_path = os.path.join(self.jianshi_dir, f"{unique_id}.gif")
-                    if os.path.exists(gif_path):
+                    item_name = item.get('item_name', '')
+                    derived_id = self._extract_jianshi_id(item_name)
+                    base_name = item.get('base_name') or normalize_item_base_name(item_name)
+                    candidates = [
+                        derived_id,
+                        item.get('unique_id', ''),
+                        base_name,
+                        item_name,
+                    ]
+                    matched_path = None
+                    for cand in candidates:
+                        if cand and cand.lower() in jianshi_index:
+                            matched_path = jianshi_index[cand.lower()]
+                            break
+                    if matched_path and os.path.exists(matched_path):
                         jianshi_items.append({
-                            'item_name': item['item_name'],
-                            'unique_id': unique_id,
-                            'item_level': item['item_level'],
-                            'gif_path': gif_path
+                            'item_name': item_name,
+                            'unique_id': derived_id,
+                            'item_level': item.get('item_level', ''),
+                            'gif_path': matched_path
                         })
-                
+
                 if not jianshi_items:
                     yield event.plain_result("🐭 最后一次偷吃的物品中没有可检视的物品，或检查检视资源是否完整下载")
                     return
-                
-                # 获取当前要检视的物品（按顺序轮流）
+
                 item_to_show = jianshi_items[current_index % len(jianshi_items)]
-                
-                # 更新检视索引，准备下次检视
+
                 next_index = (current_index + 1) % len(jianshi_items)
                 await db.execute(
                     "UPDATE user_last_touchi SET jianshi_index = ? WHERE user_id = ?",
                     (next_index, user_id)
                 )
                 await db.commit()
-                
-                # 发送检视gif（仅发送gif，不附带文字）
+
                 yield event.image_result(item_to_show['gif_path'])
-                
+
         except Exception as e:
             logger.error(f"检视物品时出错: {e}")
             yield event.plain_result("🐭 检视失败，请检查检视资源是否完整下载")

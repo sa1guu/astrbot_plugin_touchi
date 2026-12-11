@@ -1,51 +1,58 @@
 import os
 import asyncio
 import time
-import aiosqlite  
+from typing import List
+import aiosqlite
 from datetime import datetime
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.star import Context, Star, register, StarTools
 from astrbot.api import logger, AstrBotConfig
-from astrbot.api.event.filter import command
+from astrbot.api.event.filter import command, event_message_type, EventMessageType
+from astrbot.api.message_components import At, Plain, Image
 from .core.chixiao import ChixiaoSystem
+from .core.touchi import configure_custom_items_dir, invalidate_items_cache
 from .core.touchi_tools import TouchiTools
 from .core.tujian import TujianTools
 from .core.zhou import ZhouGame
+from .core.custom_items import (
+    CustomItemManager,
+    LEVEL_DISPLAY,
+    RARITY_DISPLAY,
+    extract_image_bytes_from_event,
+    parse_item_params,
+)
 
 
-
-@register("astrbot_plugin_touchi", "touchi", "这是一个为 AstrBot 开发的三角洲鼠鼠偷吃群娱插件，增加了鼠鼠榜每日密码猛攻转盘", "2.8.3")
+@register("astrbot_plugin_touchi", "touchi", "这是一个为 AstrBot 开发的三角洲鼠鼠偷吃群娱插件，增加了鼠鼠榜每日密码猛攻转盘与管理员自定义物品", "2.8.4")
 class Main(Star):
     @classmethod
     def info(cls):
         return {
             "name": "astrbot_plugin_touchi",
-            "version": "2.8.3",
-            "description": "这是一个为 AstrBot 开发的三角洲鼠鼠偷吃群娱插件，增加了鼠鼠榜每日密码猛攻转盘等多种功能",
+            "version": "2.8.4",
+            "description": "这是一个为 AstrBot 开发的三角洲鼠鼠偷吃群娱插件，增加了鼠鼠榜每日密码猛攻转盘与管理员自定义物品等多种功能",
             "author": "sa1guu"
         }
-    
-
 
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
-        
+
         self.config = config or {}
         self.enable_touchi = self.config.get("enable_touchi", True)
-        self.enable_beauty_pic = self.config.get("enable_beauty_pic", True)
-        
+        self.enable_beauty_pic = self.config.get("enable_beauty_pic", False)
+
         # 读取群聊白名单配置
         self.enable_group_whitelist = self.config.get("enable_group_whitelist", False)
         self.group_whitelist = self.config.get("group_whitelist", [])
-        
+
         # 读取时间限制配置
         self.enable_time_limit = self.config.get("enable_time_limit", False)
         self.time_limit_start = self.config.get("time_limit_start", "09:00:00")
         self.time_limit_end = self.config.get("time_limit_end", "22:00:00")
-        
+
         # 读取静态图片配置
         self.enable_static_image = self.config.get("enable_static_image", False)
-        
+
         # 读取实验性概率调节配置（从 AstrBot 配置系统）
         self.experimental_custom_drop_rates = self.config.get("enable_custom_drop_rates", False)
         self.normal_mode_drop_rates = self.config.get("normal_mode_drop_rates", {
@@ -59,31 +66,31 @@ class Main(Star):
             "gold": 0.45,
             "red": 0.10
         })
-        
+
         # 验证概率配置的有效性
         if self.experimental_custom_drop_rates:
-            # 验证正常模式概率
             normal_sum = sum(self.normal_mode_drop_rates.values())
-            if abs(normal_sum - 1.0) > 0.01:
-                logger.warning(f"⚠️ 正常模式概率配置总和不为1.0（当前: {normal_sum:.2f}），已禁用自定义概率功能")
-                self.experimental_custom_drop_rates = False
-            
-            # 验证猛攻模式概率
             menggong_sum = sum(self.menggong_mode_drop_rates.values())
-            if abs(menggong_sum - 1.0) > 0.01:
-                logger.warning(f"⚠️ 猛攻模式概率配置总和不为1.0（当前: {menggong_sum:.2f}），已禁用自定义概率功能")
+            if abs(normal_sum - 1.0) > 0.01:
+                logger.warning(f"正常模式概率配置总和不为1.0（当前: {normal_sum:.2f}），已禁用自定义概率功能")
+                self.experimental_custom_drop_rates = False
+            elif abs(menggong_sum - 1.0) > 0.01:
+                logger.warning(f"猛攻模式概率配置总和不为1.0（当前: {menggong_sum:.2f}），已禁用自定义概率功能")
                 self.experimental_custom_drop_rates = False
             else:
-                logger.info("✅ 自定义概率配置已启用")
-        
-        # Define path for the plugin's private database in its data directory
-        # 使用相对路径，避免硬编码绝对路径
-        # 获取AstrBot根目录，然后构建数据目录路径
+                logger.info("自定义概率配置已启用")
+
+        # 获取AstrBot根目录，构建插件数据目录路径
         current_dir = os.path.dirname(os.path.abspath(__file__))
         astrbot_root = os.path.dirname(os.path.dirname(os.path.dirname(current_dir)))
         data_dir = os.path.join(astrbot_root, "data", "plugin_data", "astrbot_plugin_touchi")
         os.makedirs(data_dir, exist_ok=True)
         self.db_path = os.path.join(data_dir, "collection.db")
+
+        # 初始化自定义物品持久化目录（更新插件时数据不会丢失）
+        self.custom_items_dir = os.path.join(data_dir, "custom_items")
+        configure_custom_items_dir(self.custom_items_dir)
+        self.custom_item_manager = CustomItemManager(self.custom_items_dir)
         
         # Initialize the database table
         asyncio.create_task(self._initialize_database())
@@ -189,6 +196,16 @@ class Main(Star):
                         jianshi_index INTEGER DEFAULT 0
                     );
                 """)
+
+                # 洲了个洲彩蛋触发记录表
+                await db.execute("""
+                    CREATE TABLE IF NOT EXISTS zhou_trigger_events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id TEXT NOT NULL,
+                        trigger_time INTEGER NOT NULL,
+                        reward_claimed INTEGER DEFAULT 0
+                    );
+                """)
                 
                 await db.commit()
             
@@ -199,40 +216,43 @@ class Main(Star):
         except Exception as e:
             logger.error(f"初始化偷吃插件数据库[collection.db]时出错: {e}")
     
+    @staticmethod
+    def _is_admin(event: AstrMessageEvent) -> bool:
+        """统一管理员权限检查，兼容不同 AstrBot 版本。"""
+        if hasattr(event, "is_admin") and callable(event.is_admin):
+            try:
+                if event.is_admin():
+                    return True
+            except Exception:
+                pass
+        return getattr(event, "role", None) == "admin"
+
     def _check_group_permission(self, message_event):
         """
-        检查群聊白名单权限
+        检查群聊白名单权限（优先使用 get_group_id，兼容开启会话隔离的场景）
         返回: 是否允许
         """
-        # 如果未启用白名单功能，直接允许
         if not self.enable_group_whitelist:
             return True
-        
-        # 私聊始终允许
-        if message_event.session_id.startswith("person_"):
-            return True
-        
-        # 获取群号
-        group_id = message_event.session_id.replace("group_", "")
-        
-        # 检查是否在白名单中（支持字符串和数字类型的群号）
-        # 将群号转换为字符串进行比较，同时也检查数字类型
-        group_id_str = str(group_id)
-        try:
-            group_id_int = int(group_id)
-        except ValueError:
-            group_id_int = None
-        
-        for whitelist_group in self.group_whitelist:
-            # 支持字符串比较
-            if str(whitelist_group) == group_id_str:
+
+        group_id = None
+        if hasattr(message_event, "get_group_id") and callable(message_event.get_group_id):
+            group_id = message_event.get_group_id()
+
+        # 兼容无 get_group_id 或回退解析 session_id
+        if not group_id:
+            session_id = str(getattr(message_event, "session_id", "") or "")
+            if not session_id or session_id.startswith("person_"):
                 return True
-            # 支持数字比较
-            if group_id_int is not None and whitelist_group == group_id_int:
+            if session_id.startswith("group_"):
+                group_id = session_id.replace("group_", "", 1)
+            else:
+                # 非群聊会话（私聊）始终允许
                 return True
-        
-        # 非白名单群聊禁用
-        return False
+
+        group_id_str = str(group_id).strip()
+        whitelist_set = {str(w).strip() for w in (self.group_whitelist or [])}
+        return group_id_str in whitelist_set
     
     def _check_time_permission(self):
         """
@@ -279,136 +299,25 @@ class Main(Star):
             if error_msg:
                 yield event.plain_result(error_msg)
             return
-        
+
         async for result in self.touchi_tools.get_touchi(event):
             yield result
-        
-        # 检查是否触发了洲了个洲游戏或赤枭对抗
-        if hasattr(self.touchi_tools, '_delayed_result') and self.touchi_tools._delayed_result:
-            delayed_result = self.touchi_tools._delayed_result
-            
-            # 检查是否触发赤枭对抗
+
+        # 检查本次偷吃是否触发了洲了个洲游戏（通过 per-event 结果避免多用户并发串台）
+        touchi_result = getattr(event, "_touchi_result", None)
+        if touchi_result and touchi_result.get("zhou_triggered", False):
             user_id = event.get_sender_id()
-            group_id = event.get_group_id()
-            
-            # 检查赤枭对抗（需要偷吃成功且没有事件触发）
-            if (delayed_result.get('success', False) and 
-                not delayed_result.get('has_event', False) and
-                'message' in delayed_result):
-                
-                try:
-                    # 从消息中提取总价值
-                    message = delayed_result.get('message', '')
-                    # 查找 "总价值: X" 来提取价值
-                    import re
-                    value_match = re.search(r'总价值:\s*([0-9,]+)', message)
-                    if value_match:
-                        total_value = int(value_match.group(1).replace(',', ''))
-                        
-                        # 检查猛攻状态（用于赤枭对抗概率计算）
-                        economy_data = await self.touchi_tools.get_user_economy_data(user_id)
-                        current_time = int(time.time())
-                        is_menggong_active = (economy_data and 
-                                            economy_data.get('menggong_active') and 
-                                            economy_data.get('menggong_end_time') and 
-                                            current_time < economy_data['menggong_end_time'])
-                        
-                        # 检查赤枭对抗（传递猛攻状态）
-                        triggered, result_type, chixiao_id, amount, emoji_path = await self.touchi_tools.check_chixiao_battle(
-                            user_id, total_value, is_menggong_active
-                        )
-                        
-                        if triggered:
-                            # 获取群成员昵称
-                            nickname_map = {}
-                            if group_id:
-                                nickname_map = await self.touchi_tools._get_group_member_nicknames(event, group_id)
-                            
-                            # 获取赤枭昵称
-                            chixiao_nickname = nickname_map.get(chixiao_id, f"用户{chixiao_id[:6]}")
-                            
-                            # 获取用户昵称
-                            user_nickname = nickname_map.get(user_id, f"用户{user_id[:6]}")
-                            
-                            # 构建对抗消息
-                            if result_type == "chixiao_won":
-                                battle_message = (
-                                    f"⚔️ 赤枭对抗触发！\n\n"
-                                    f"👤 偷吃者: {user_nickname}\n"
-                                    f"🔴 赤枭: {chixiao_nickname}\n\n"
-                                    f"💀 结果: 你被赤枭打死了！\n"
-                                    f"💸 被夺走价值: {amount:,}\n"
-                                    f"📢 @{chixiao_id}"
-                                )
-                            else:  # victim_won
-                                battle_message = (
-                                    f"⚔️ 赤枭对抗触发！\n\n"
-                                    f"👤 偷吃者: {user_nickname}\n"
-                                    f"🔴 赤枭: {chixiao_nickname}\n\n"
-                                    f"🎉 结果: 你将赤枭打死了！\n"
-                                    f"💰 获得赤枭所有价值: {amount:,}\n"
-                                    f"📢 @{chixiao_id}"
-                                )
-                            
-                            # 构建战斗结果链
-                            battle_chain = [
-                                Plain(battle_message)
-                            ]
-                            
-                            # 添加表情图片
-                            if emoji_path and os.path.exists(emoji_path):
-                                battle_chain.append(Image.fromFileSystem(emoji_path))
-                            
-                            # 先发送偷吃结果
-                            chain = [
-                                At(qq=event.get_sender_id()),
-                                Plain(f"\n{delayed_result['message']}")
-                            ]
-                            if delayed_result.get('image_path'):
-                                chain.append(Image.fromFileSystem(delayed_result['image_path']))
-                            yield event.chain_result(chain)
-                            
-                            # 再发送战斗结果
-                            yield event.chain_result(battle_chain)
-                            
-                            # 清理延迟结果
-                            self.touchi_tools._delayed_result = None
-                            return  # 提前返回，不执行后续代码
-                            
-                except Exception as e:
-                    logger.error(f"处理赤枭对抗时出错: {e}")
-                    import traceback
-                    traceback.print_exc()
-            
-            # 检查是否触发了洲了个洲游戏
-            if delayed_result.get('zhou_triggered', False):
-                try:
-                    # 启动偷吃触发的洲了个洲游戏
-                    success, image_path, message = await self.zhou_game.start_new_game(user_id, is_triggered=True)
-                    
-                    print(f"[DEBUG] 偷吃触发洲了个洲游戏 - 用户: {user_id}, 成功: {success}, 图片路径: {image_path}")
-                    
-                    if success and image_path:
-                        # 检查图片文件是否存在
-                        if os.path.exists(image_path):
-                            print(f"[DEBUG] 图片文件存在，准备发送: {image_path}")
-                            yield event.image_result(image_path)
-                            yield event.plain_result(message)
-                        else:
-                            print(f"[DEBUG] 图片文件不存在: {image_path}")
-                            yield event.plain_result(f"游戏启动成功但图片文件缺失: {message}")
-                    else:
-                        print(f"[DEBUG] 游戏启动失败或无图片路径")
-                        yield event.plain_result(message)
-                        
-                except Exception as e:
-                    logger.error(f"启动偷吃触发的洲了个洲游戏时出错: {e}")
-                    import traceback
-                    traceback.print_exc()
-                    yield event.plain_result("🎮 洲了个洲游戏启动失败，请稍后重试")
-            
-            # 清理延迟结果
-            self.touchi_tools._delayed_result = None
+            try:
+                success, image_path, message = await self.zhou_game.start_new_game(user_id, is_triggered=True)
+                logger.debug(f"偷吃触发洲了个洲游戏 - 用户: {user_id}, 成功: {success}, 图片路径: {image_path}")
+                if success and image_path and os.path.exists(image_path):
+                    yield event.image_result(image_path)
+                    yield event.plain_result(message)
+                else:
+                    yield event.plain_result(message)
+            except Exception as e:
+                logger.error(f"启动偷吃触发的洲了个洲游戏时出错: {e}")
+                yield event.plain_result("🎮 洲了个洲游戏启动失败，请稍后重试")
 
     @command("鼠鼠图鉴")
     async def tujian(self, event: AstrMessageEvent):
@@ -435,7 +344,7 @@ class Main(Star):
     async def set_multiplier(self, event: AstrMessageEvent):
        """设置偷吃和猛攻的速度倍率（仅管理员）"""
        # 检查用户是否为管理员
-       if event.role != "admin":
+       if not self._is_admin(event):
            yield event.plain_result("❌ 此指令仅限管理员使用")
            return
            
@@ -541,7 +450,7 @@ class Main(Star):
     async def clear_user_data(self, event: AstrMessageEvent):
         """清除用户数据（仅管理员）"""
         # 检查用户是否为管理员
-        if event.role != "admin":
+        if not self._is_admin(event):
             yield event.plain_result("❌ 此指令仅限管理员使用")
             return
         
@@ -569,7 +478,7 @@ class Main(Star):
     async def set_base_teqin_level(self, event: AstrMessageEvent):
         """设置特勤处基础等级（仅管理员）"""
         # 检查用户是否为管理员
-        if event.role != "admin":
+        if not self._is_admin(event):
             yield event.plain_result("❌ 此指令仅限管理员使用")
             return
             
@@ -599,7 +508,7 @@ class Main(Star):
     async def set_time_limit(self, event: AstrMessageEvent):
         """设置插件使用时间限制"""
         # 管理员权限检查
-        if not event.is_admin():
+        if not self._is_admin(event):
             yield event.plain_result("❌ 此功能仅限管理员使用")
             return
         
@@ -689,6 +598,10 @@ class Main(Star):
 • 鼠鼠限时 - 设置插件使用时间范围限制 如 09:00:00 22:00:00
 • 刷新密码 - 强制刷新密码缓存
 • 六套时间倍率 [倍率] - 设置六套时间倍率(0.1-10.0)
+• 添加物品 [名称 价值 品质 尺寸 稀有度] - 对话添加自定义偷吃物品(支持图文一步添加或分步对话)
+• 自定义物品 / 物品列表 - 查看管理员已添加的自定义物品
+• 修改物品 [名称或ID] [参数...] - 修改自定义物品名称/价值/品质/尺寸/稀有度/图片
+• 删除物品 [名称或ID] - 删除指定自定义物品
 
 更新：配置文件中开设置群聊启用白名单
 💡 提示：
@@ -775,7 +688,7 @@ class Main(Star):
     async def refresh_mima(self, event: AstrMessageEvent):
         """强制刷新密码缓存（仅管理员）"""
         # 检查用户是否为管理员
-        if event.role != "admin":
+        if not self._is_admin(event):
             yield event.plain_result("❌ 此指令仅限管理员使用")
             return
         
@@ -802,7 +715,7 @@ class Main(Star):
     async def set_menggong_time_multiplier(self, event: AstrMessageEvent):
         """设置六套时间倍率（仅管理员）"""
         # 检查用户是否为管理员
-        if event.role != "admin":
+        if not self._is_admin(event):
             yield event.plain_result("❌ 此指令仅限管理员使用")
             return
         
@@ -942,23 +855,23 @@ class Main(Star):
                     yield event.plain_result("❌ 你有个人游戏正在进行中，请先完成或重新开始个人游戏")
                     return
                 success, image_path, message = await self.zhou_game.start_group_game(group_id, user_id)
-                print(f"[DEBUG] 群聊洲了个洲游戏 - 群组: {group_id}, 用户: {user_id}, 成功: {success}, 图片路径: {image_path}")
+                logger.debug(f"群聊洲了个洲游戏 - 群组: {group_id}, 用户: {user_id}, 成功: {success}, 图片路径: {image_path}")
             else:
                 # 私聊中使用个人游戏（主动发送，is_triggered=False）
                 success, image_path, message = await self.zhou_game.start_new_game(user_id, is_triggered=False)
-                print(f"[DEBUG] 主动发送洲了个洲游戏 - 用户: {user_id}, 成功: {success}, 图片路径: {image_path}")
+                logger.debug(f"主动发送洲了个洲游戏 - 用户: {user_id}, 成功: {success}, 图片路径: {image_path}")
             
             if success and image_path:
                 # 检查图片文件是否存在
                 if os.path.exists(image_path):
-                    print(f"[DEBUG] 主动游戏图片文件存在，准备发送: {image_path}")
+                    logger.debug(f"主动游戏图片文件存在，准备发送: {image_path}")
                     yield event.image_result(image_path)
                     yield event.plain_result(message)
                 else:
-                    print(f"[DEBUG] 主动游戏图片文件不存在: {image_path}")
+                    logger.warning(f"主动游戏图片文件不存在: {image_path}")
                     yield event.plain_result(f"游戏启动成功但图片文件缺失: {message}")
             else:
-                print(f"[DEBUG] 主动游戏启动失败或无图片路径")
+                logger.debug("主动游戏启动失败或无图片路径")
                 yield event.plain_result(message)
                 
         except Exception as e:
@@ -1272,17 +1185,16 @@ class Main(Star):
             # 导入并执行独立转盘文件
             try:
                 from .roulette_standalone import generate_roulette
-                
-                # 生成转盘
-                result = generate_roulette()
-                
+
+                # 在线程池中生成转盘，避免阻塞事件循环
+                loop = asyncio.get_running_loop()
+                result = await loop.run_in_executor(None, generate_roulette)
+
                 if result["success"]:
-                    # 发送GIF
                     gif_path = result["gif_path"]
                     if os.path.exists(gif_path):
                         yield event.image_result(gif_path)
-                        
-                        # 成功发送后删除GIF
+
                         try:
                             os.remove(gif_path)
                             logger.info(f"已删除转盘GIF: {gif_path}")
@@ -1292,13 +1204,318 @@ class Main(Star):
                         yield event.plain_result("❌ 转盘GIF文件未找到")
                 else:
                     yield event.plain_result(result["message"])
-                    
+
             except ImportError as e:
                 if "PIL" in str(e) or "Pillow" in str(e):
                     yield event.plain_result("❌ 转盘功能需要安装PIL依赖\n请运行: pip install Pillow>=8.0.0")
                 else:
                     yield event.plain_result(f"❌ 转盘功能导入失败: {str(e)}")
-                    
+
         except Exception as e:
             logger.error(f"鼠鼠转盘生成失败: {e}")
             yield event.plain_result("❌ 鼠鼠转盘启动失败，请稍后重试")
+
+    # ================= 管理员对话自定义偷吃物品功能 =================
+
+    def _refresh_items_after_custom_change(self):
+        """自定义物品变更后立即刷新偷吃与图鉴缓存。"""
+        invalidate_items_cache()
+        self.tujian_tools.reload_items()
+
+    @staticmethod
+    def _custom_item_param_guide() -> str:
+        return (
+            "📝 请回复物品参数（空格分隔）：\n"
+            "格式：名称 价值 [品质] [尺寸] [稀有度] [权重=1.0]\n"
+            "示例：黄金大饼 128w 红 2x2 普通\n\n"
+            "• 价值：支持整数或单位（如 500000、50w、1.5万）\n"
+            "• 品质：蓝 / 紫 / 金 / 红（不填则按价值自动推断）\n"
+            "• 尺寸：1x1 ~ 7x7（默认 1x1，如 2x2、3x4）\n"
+            "• 稀有度：普通 / 稀有 / 超稀有（默认 普通）\n"
+            "• 权重：如 权重=2.0（默认 1.0，可选）\n"
+            "• 发送“取消”可随时退出添加流程"
+        )
+
+    @staticmethod
+    def _strip_command_prefix(message_str: str, cmd_name: str) -> List[str]:
+        text = (message_str or "").strip()
+        if text.startswith("/"):
+            text = text[1:].strip()
+        if text.startswith(cmd_name):
+            text = text[len(cmd_name):].strip()
+        return text.split() if text else []
+
+    @command("添加物品")
+    async def add_custom_item_cmd(self, event: AstrMessageEvent):
+        """管理员通过对话添加偷吃物品（支持图文一步到位或分步对话引导）"""
+        if not self._is_admin(event):
+            yield event.plain_result("❌ 此指令仅限管理员使用")
+            return
+
+        try:
+            session_id = str(getattr(event, "session_id", "") or event.get_group_id() or event.get_sender_id())
+            user_id = str(event.get_sender_id())
+            tokens = self._strip_command_prefix(event.message_str, "添加物品")
+            image_bytes = await extract_image_bytes_from_event(event)
+
+            # 如果同时带了参数，先解析参数
+            parsed_params = None
+            if tokens:
+                parsed_params, err = parse_item_params(tokens, require_name_and_value=True)
+                if err:
+                    yield event.plain_result(f"❌ 参数解析失败：{err}\n\n{self._custom_item_param_guide()}")
+                    return
+
+            # 情况 1：图片和参数齐全 -> 立即创建
+            if image_bytes and parsed_params:
+                try:
+                    item = self.custom_item_manager.add_item(
+                        image_bytes=image_bytes,
+                        display_name=parsed_params["display_name"],
+                        value=parsed_params["value"],
+                        level=parsed_params.get("level"),
+                        size=parsed_params.get("size", "1x1"),
+                        rarity=parsed_params.get("rarity", "normal"),
+                        drop_weight=parsed_params.get("drop_weight", 1.0),
+                        created_by=user_id,
+                    )
+                    self._refresh_items_after_custom_change()
+                    self.custom_item_manager.clear_session(session_id, user_id)
+                    summary = self.custom_item_manager.format_item_summary(item)
+                    chain = [
+                        Plain(f"✅ 已成功添加自定义偷吃物品（立即生效）！\n\n{summary}"),
+                        Image.fromFileSystem(item["path"]),
+                    ]
+                    yield event.chain_result(chain)
+                except ValueError as ve:
+                    yield event.plain_result(f"❌ 添加物品失败：{ve}")
+                return
+
+            # 情况 2：已有图片、缺少参数 -> 进入多轮对话等待参数
+            if image_bytes and not parsed_params:
+                self.custom_item_manager.start_session(session_id, user_id, image_bytes=image_bytes)
+                yield event.plain_result(f"🖼️ 已收到物品图片！\n\n{self._custom_item_param_guide()}")
+                return
+
+            # 情况 3：已有参数、缺少图片 -> 进入多轮对话等待图片
+            if parsed_params and not image_bytes:
+                self.custom_item_manager.start_session(session_id, user_id, params=parsed_params)
+                yield event.plain_result(
+                    f"✅ 已记录物品参数：{parsed_params['display_name']}（价值 {parsed_params['value']:,}）\n"
+                    f"🖼️ 请直接发送该物品的图片（5分钟内有效，发送“取消”可退出）。"
+                )
+                return
+
+            # 情况 4：无图无参 -> 开启对话向导
+            self.custom_item_manager.start_session(session_id, user_id)
+            yield event.plain_result(
+                "🛠️ 已开启管理员自定义物品添加向导（5分钟内有效）：\n"
+                "1️⃣ 请先发送物品图片（也可以图文一起发送）\n"
+                "2️⃣ 再发送物品参数：名称 价值 [品质] [尺寸] [稀有度]\n"
+                "💡 示例：黄金大饼 128w 红 2x2 普通\n"
+                "💡 发送“取消”可随时退出"
+            )
+        except Exception as e:
+            logger.error(f"添加自定义物品指令出错: {e}")
+            yield event.plain_result(f"❌ 添加物品时出错：{e}")
+
+    @event_message_type(EventMessageType.ALL)
+    async def handle_admin_item_conversation(self, event: AstrMessageEvent):
+        """处理管理员添加自定义物品的多轮对话输入。"""
+        session_id = str(getattr(event, "session_id", "") or event.get_group_id() or event.get_sender_id())
+        user_id = str(event.get_sender_id())
+
+        session = self.custom_item_manager.get_session(session_id, user_id)
+        if not session:
+            return
+        if not self._is_admin(event):
+            return
+
+        text = (event.message_str or "").strip()
+        # 如果用户重新发送了“添加物品”指令本身，交给 command 处理器处理
+        stripped_cmd = text[1:].strip() if text.startswith("/") else text
+        if stripped_cmd.startswith("添加物品"):
+            return
+
+        # 阻止事件继续流转到 LLM
+        if hasattr(event, "stop_event") and callable(event.stop_event):
+            event.stop_event()
+
+        if text in ("取消", "退出", "cancel", "exit"):
+            self.custom_item_manager.clear_session(session_id, user_id)
+            yield event.plain_result("🛑 已取消自定义物品添加流程。")
+            return
+
+        try:
+            image_bytes = await extract_image_bytes_from_event(event)
+            if image_bytes:
+                session = self.custom_item_manager.update_session(session_id, user_id, image_bytes=image_bytes)
+
+            tokens = text.split() if text else []
+            if tokens:
+                parsed_params, err = parse_item_params(tokens, require_name_and_value=True)
+                if err:
+                    if image_bytes:
+                        yield event.plain_result(
+                            f"🖼️ 已保存图片，但参数格式有误：{err}\n\n{self._custom_item_param_guide()}"
+                        )
+                    else:
+                        yield event.plain_result(f"❌ 参数格式有误：{err}\n\n{self._custom_item_param_guide()}")
+                    return
+                session = self.custom_item_manager.update_session(session_id, user_id, params=parsed_params)
+
+            has_image = bool(session.get("image_bytes"))
+            params = session.get("params") or {}
+            has_params = bool(params.get("display_name") and "value" in params)
+
+            if has_image and has_params:
+                try:
+                    item = self.custom_item_manager.add_item(
+                        image_bytes=session["image_bytes"],
+                        display_name=params["display_name"],
+                        value=params["value"],
+                        level=params.get("level"),
+                        size=params.get("size", "1x1"),
+                        rarity=params.get("rarity", "normal"),
+                        drop_weight=params.get("drop_weight", 1.0),
+                        created_by=user_id,
+                    )
+                    self._refresh_items_after_custom_change()
+                    self.custom_item_manager.clear_session(session_id, user_id)
+                    summary = self.custom_item_manager.format_item_summary(item)
+                    chain = [
+                        Plain(f"✅ 已成功添加自定义偷吃物品（立即生效）！\n\n{summary}"),
+                        Image.fromFileSystem(item["path"]),
+                    ]
+                    yield event.chain_result(chain)
+                except ValueError as ve:
+                    # 保留图片，让管理员修正参数（如重名）
+                    self.custom_item_manager.update_session(session_id, user_id, params={})
+                    yield event.plain_result(f"❌ 保存失败：{ve}\n请重新发送参数，或发送“取消”退出。")
+                return
+
+            if has_image and not has_params:
+                yield event.plain_result(f"🖼️ 已收到物品图片！\n\n{self._custom_item_param_guide()}")
+                return
+
+            if has_params and not has_image:
+                yield event.plain_result(
+                    f"✅ 已记录物品参数：{params['display_name']}（价值 {params['value']:,}）\n"
+                    f"🖼️ 请发送该物品的图片（发送“取消”可退出）。"
+                )
+                return
+
+            yield event.plain_result("🖼️ 请发送物品图片，或发送“取消”退出添加流程。")
+        except Exception as e:
+            logger.error(f"处理管理员自定义物品对话失败: {e}")
+            yield event.plain_result(f"❌ 处理输入时出错：{e}（发送“取消”可退出）")
+
+    @command("自定义物品")
+    async def list_custom_items_cmd(self, event: AstrMessageEvent):
+        """查看管理员已添加的自定义物品列表"""
+        if not self._is_admin(event):
+            yield event.plain_result("❌ 此指令仅限管理员使用")
+            return
+
+        items = self.custom_item_manager.list_items()
+        if not items:
+            yield event.plain_result("📦 当前还没有自定义偷吃物品。\n💡 使用“添加物品”指令即可通过对话添加！")
+            return
+
+        lines = [f"📦 自定义偷吃物品列表（共 {len(items)} 件）：\n"]
+        for idx, item in enumerate(items, 1):
+            lvl_cn = LEVEL_DISPLAY.get(item.get("level", ""), item.get("level", ""))
+            rar_cn = RARITY_DISPLAY.get(item.get("rarity", "normal"), "普通")
+            weight = item.get("drop_weight", 1.0)
+            w_str = f" | 权重:{weight:g}x" if weight != 1.0 else ""
+            lines.append(
+                f"{idx}. {item['display_name']} | {lvl_cn} | {item['size']} | "
+                f"{item['value']:,} 哈夫币 | {rar_cn}{w_str}\n   ID: {item['id']}"
+            )
+        lines.append("\n💡 可使用“修改物品 <名称或ID> <参数>”或“删除物品 <名称或ID>”进行管理")
+        yield event.plain_result("\n".join(lines))
+
+    @command("物品列表")
+    async def list_custom_items_alias(self, event: AstrMessageEvent):
+        """自定义物品列表别名指令"""
+        async for res in self.list_custom_items_cmd(event):
+            yield res
+
+    @command("修改物品")
+    async def update_custom_item_cmd(self, event: AstrMessageEvent):
+        """修改已添加的自定义偷吃物品参数或图片（仅管理员）"""
+        if not self._is_admin(event):
+            yield event.plain_result("❌ 此指令仅限管理员使用")
+            return
+
+        try:
+            tokens = self._strip_command_prefix(event.message_str, "修改物品")
+            image_bytes = await extract_image_bytes_from_event(event)
+
+            if not tokens:
+                yield event.plain_result(
+                    "❌ 请指定要修改的物品名称或 ID。\n"
+                    "用法：修改物品 <名称或ID> [名称=新名字] [价值=88w] [品质=红] [尺寸=2x2] [稀有度=稀有] [权重=1.5]\n"
+                    "💡 也可同时附带或引用新图片来替换物品图标"
+                )
+                return
+
+            identifier = tokens[0]
+            param_tokens = tokens[1:]
+            parsed_params = {}
+            if param_tokens:
+                parsed_params, err = parse_item_params(param_tokens, require_name_and_value=False)
+                if err:
+                    yield event.plain_result(f"❌ 参数解析失败：{err}")
+                    return
+
+            if not parsed_params and not image_bytes:
+                yield event.plain_result("❌ 请至少提供一项要修改的参数或附带新图片。")
+                return
+
+            updated = self.custom_item_manager.update_item(
+                identifier=identifier,
+                display_name=parsed_params.get("display_name"),
+                value=parsed_params.get("value"),
+                level=parsed_params.get("level"),
+                size=parsed_params.get("size"),
+                rarity=parsed_params.get("rarity"),
+                drop_weight=parsed_params.get("drop_weight"),
+                image_bytes=image_bytes,
+            )
+            self._refresh_items_after_custom_change()
+            summary = self.custom_item_manager.format_item_summary(updated)
+            chain = [
+                Plain(f"✅ 自定义物品已更新（立即生效）！\n\n{summary}"),
+                Image.fromFileSystem(updated["path"]),
+            ]
+            yield event.chain_result(chain)
+        except ValueError as ve:
+            yield event.plain_result(f"❌ 修改失败：{ve}")
+        except Exception as e:
+            logger.error(f"修改自定义物品时出错: {e}")
+            yield event.plain_result(f"❌ 修改物品时出错：{e}")
+
+    @command("删除物品")
+    async def delete_custom_item_cmd(self, event: AstrMessageEvent):
+        """删除自定义偷吃物品（仅管理员）"""
+        if not self._is_admin(event):
+            yield event.plain_result("❌ 此指令仅限管理员使用")
+            return
+
+        try:
+            tokens = self._strip_command_prefix(event.message_str, "删除物品")
+            if not tokens:
+                yield event.plain_result("❌ 请指定要删除的自定义物品名称或 ID，例如：删除物品 黄金大饼")
+                return
+
+            removed = self.custom_item_manager.delete_item(tokens[0])
+            self._refresh_items_after_custom_change()
+            yield event.plain_result(
+                f"🗑️ 已删除自定义物品：{removed.get('display_name', tokens[0])}（ID: {removed.get('id', '')}）"
+            )
+        except ValueError as ve:
+            yield event.plain_result(f"❌ 删除失败：{ve}")
+        except Exception as e:
+            logger.error(f"删除自定义物品时出错: {e}")
+            yield event.plain_result(f"❌ 删除物品时出错：{e}")

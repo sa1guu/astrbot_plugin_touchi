@@ -1,19 +1,28 @@
-import os
-import random
-from PIL import Image, ImageDraw
-from datetime import datetime
 import glob
+import json
+import logging
 import math
 import os
+import random
+import time
+from datetime import datetime
+from PIL import Image, ImageDraw
+
+try:
+    from astrbot.api import logger
+except Exception:
+    logger = logging.getLogger("touchi")
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
 items_dir = os.path.join(script_dir, "items")
 xinwuzi_dir = os.path.join(script_dir, "xinwuzi")
+custom_items_dir = os.path.join(script_dir, "custom_items")
 expressions_dir = os.path.join(script_dir, "expressions")
 output_dir = os.path.join(script_dir, "output")
 
 os.makedirs(items_dir, exist_ok=True)
 os.makedirs(xinwuzi_dir, exist_ok=True)
+os.makedirs(custom_items_dir, exist_ok=True)
 os.makedirs(expressions_dir, exist_ok=True)
 os.makedirs(output_dir, exist_ok=True)
 
@@ -41,179 +50,283 @@ ULTRA_RARE_ITEMS = {
 
 # 自动生成的物品价值映射表
 ITEM_VALUES = {}
-_items_cache_time = 0
-
-def generate_item_values():
-    """自动从文件夹读取物品图片生成价值映射"""
-    global ITEM_VALUES, _items_cache_time
-    import time
-    
-    current_time = time.time()
-    # 缓存5分钟，避免频繁读取文件系统
-    if ITEM_VALUES and (current_time - _items_cache_time) < 300:
-        return ITEM_VALUES
-    
-    print("[Touchi] 开始自动生成物品价值映射...")
-    generated_values = {}
-    valid_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp')
-    
-    def scan_directory_for_items(directory):
-        """扫描目录中的物品文件"""
-        if not os.path.exists(directory):
-            return {}
-            
-        local_values = {}
-        
-        # 扫描当前目录
-        for filename in os.listdir(directory):
-            file_path = os.path.join(directory, filename)
-            
-            if os.path.isdir(file_path):
-                # 递归扫描子目录
-                sub_values = scan_directory_for_items(file_path)
-                local_values.update(sub_values)
-            elif filename.lower().endswith(valid_extensions):
-                # 处理图片文件
-                try:
-                    name_without_ext = os.path.splitext(filename)[0]
-                    parts = name_without_ext.split('_')
-                    
-                    if len(parts) >= 3:
-                        # 解析文件名格式：颜色_尺寸x尺寸_名称_价格 或 颜色_尺寸x尺寸_名称
-                        level = parts[0].lower()
-                        size = parts[1]
-                        
-                        # 构建基础名称（不包含价格）
-                        if len(parts) >= 3 and parts[-1].isdigit():
-                            # 统一格式：颜色_尺寸x尺寸_名称_价格 或 颜色_尺寸x尺寸_名称_价格
-                            item_base_name = '_'.join(parts[:-1])
-                            price = int(parts[-1])
-                        else:
-                            # 兼容旧格式（不应该再出现，但保留以防万一）
-                            item_base_name = name_without_ext
-                            # 根据稀有度设置默认价格
-                            default_prices = {
-                                "blue": 10000,
-                                "purple": 50000,
-                                "gold": 100000,
-                                "red": 500000
-                            }
-                            price = default_prices.get(level, 10000)
-                        
-                        generated_values[item_base_name] = price
-                        
-                except (ValueError, IndexError) as e:
-                    print(f"[Touchi] 跳过无效文件名: {filename}, 错误: {e}")
-                    continue
-        
-        return local_values
-    
-    try:
-        # 扫描items目录
-        items_values = scan_directory_for_items(items_dir)
-        generated_values.update(items_values)
-        
-        # 扫描xinwuzi目录（包括子目录）
-        xinwuzi_values = scan_directory_for_items(xinwuzi_dir)
-        generated_values.update(xinwuzi_values)
-        
-        # 更新全局映射和缓存时间
-        ITEM_VALUES = generated_values
-        _items_cache_time = current_time
-        
-        print(f"[Touchi] 自动生成完成，共{len(generated_values)}个物品映射")
-        
-    except Exception as e:
-        print(f"[Touchi] 自动生成物品映射时出错: {e}")
-        # 如果自动生成失败，保持原有映射不为空
-        if not ITEM_VALUES:
-            # 设置最小的默认映射以确保系统正常运行
-            ITEM_VALUES = {
-                "blue_1x1_default": 10000,
-                "purple_1x1_default": 50000,
-                "gold_1x1_default": 100000,
-                "red_1x1_default": 500000
-            }
-    
-    return ITEM_VALUES
-
-# 在模块加载时自动生成映射
-generate_item_values()
-
-def get_item_value(item_name):
-    """获取物品价值"""
-    return ITEM_VALUES.get(item_name, 1000)
+_values_cache_time = 0
 
 # 缓存物品列表以提高性能
 _items_cache = None
 _items_cache_time = 0
 CACHE_DURATION = 300  # 5分钟缓存
 
+
+def configure_custom_items_dir(path: str):
+    """配置自定义物品持久化目录，并立即刷新物品缓存。"""
+    global custom_items_dir
+    if path:
+        custom_items_dir = path
+        os.makedirs(custom_items_dir, exist_ok=True)
+        invalidate_items_cache()
+
+
+def invalidate_items_cache():
+    """主动清除物品与价值缓存（管理员增删改物品后立即生效）。"""
+    global ITEM_VALUES, _values_cache_time, _items_cache, _items_cache_time
+    ITEM_VALUES = {}
+    _values_cache_time = 0
+    _items_cache = None
+    _items_cache_time = 0
+
+
+def _fallback_price_for_builtin(level: str, size_str: str) -> int:
+    """为未标价或标注为 0 价的内置物品（如不可拍卖的大红/联动物资）提供合理保底价值。"""
+    w, h = get_size(size_str)
+    area = max(1, w * h)
+    per_cell = {
+        "blue": 8_000,
+        "purple": 25_000,
+        "gold": 65_000,
+        "red": 200_000,
+    }.get(level, 10_000)
+    # 大格子大红适当封顶，使 3x3≈180万、3x4≈200万，与同尺寸内置大红保持一致
+    if level == "red" and area >= 9:
+        return min(area * 180_000, 2_200_000)
+    return per_cell * area
+
+
+def _load_custom_items_metadata():
+    """读取 custom_items.json 中管理员添加的自定义物品定义。"""
+    meta_path = os.path.join(custom_items_dir, "custom_items.json")
+    if not os.path.isfile(meta_path):
+        return []
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        result = []
+        for entry in data:
+            filename = entry.get("filename", "")
+            file_path = os.path.join(custom_items_dir, filename)
+            if not filename or not os.path.isfile(file_path):
+                continue
+            level = str(entry.get("level", "purple")).lower()
+            size = str(entry.get("size", "1x1"))
+            w, h = get_size(size)
+            value = int(entry.get("value", 0))
+            base_name = entry.get("base_name") or os.path.splitext(filename)[0]
+            display_name = entry.get("display_name") or base_name
+            rarity = str(entry.get("rarity", "normal")).lower()
+            drop_weight = float(entry.get("drop_weight", 1.0))
+            result.append({
+                "path": file_path,
+                "level": level,
+                "size": size,
+                "grid_width": w,
+                "grid_height": h,
+                "base_name": base_name,
+                "display_name": display_name,
+                "value": value,
+                "rarity": rarity,
+                "drop_weight": drop_weight,
+                "is_custom": True,
+                "custom_id": entry.get("id", ""),
+                "name": f"{display_name} (价值: {value:,})",
+            })
+        return result
+    except Exception as e:
+        logger.error(f"[Touchi] 读取自定义物品配置失败: {e}")
+        return []
+
+
+def normalize_item_base_name(item_name: str) -> str:
+    """将完整文件名（可能含末尾 _价格）规范化为 base_name。"""
+    if not item_name:
+        return ""
+    stem = os.path.splitext(os.path.basename(item_name))[0]
+    parts = stem.split('_')
+    if len(parts) >= 4 and parts[-1].isdigit():
+        return '_'.join(parts[:-1])
+    return stem
+
+
+def generate_item_values():
+    """自动从文件夹读取物品图片生成价值映射"""
+    global ITEM_VALUES, _values_cache_time
+
+    current_time = time.time()
+    # 缓存5分钟，避免频繁读取文件系统
+    if ITEM_VALUES and (current_time - _values_cache_time) < CACHE_DURATION:
+        return ITEM_VALUES
+
+    logger.debug("[Touchi] 开始自动生成物品价值映射...")
+    generated_values = {}
+    valid_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
+
+    def scan_directory_for_items(directory):
+        """扫描目录中的物品文件"""
+        if not os.path.exists(directory):
+            return {}
+
+        local_values = {}
+
+        for filename in os.listdir(directory):
+            file_path = os.path.join(directory, filename)
+
+            if os.path.isdir(file_path):
+                sub_values = scan_directory_for_items(file_path)
+                local_values.update(sub_values)
+            elif filename.lower().endswith(valid_extensions):
+                try:
+                    name_without_ext = os.path.splitext(filename)[0]
+                    parts = name_without_ext.split('_')
+
+                    if len(parts) >= 3:
+                        level = parts[0].lower()
+                        size = parts[1]
+
+                        if len(parts) >= 4 and parts[-1].isdigit():
+                            item_base_name = '_'.join(parts[:-1])
+                            price = int(parts[-1])
+                            if price <= 0:
+                                price = _fallback_price_for_builtin(level, size)
+                        else:
+                            item_base_name = name_without_ext
+                            price = _fallback_price_for_builtin(level, size)
+
+                        local_values[item_base_name] = price
+                        local_values[name_without_ext] = price
+
+                except (ValueError, IndexError) as e:
+                    logger.warning(f"[Touchi] 跳过无效文件名: {filename}, 错误: {e}")
+                    continue
+
+        return local_values
+
+    try:
+        items_values = scan_directory_for_items(items_dir)
+        generated_values.update(items_values)
+
+        xinwuzi_values = scan_directory_for_items(xinwuzi_dir)
+        generated_values.update(xinwuzi_values)
+
+        # 合并自定义物品价值（保留管理员精确设置的价值）
+        for custom_item in _load_custom_items_metadata():
+            stem = os.path.splitext(os.path.basename(custom_item["path"]))[0]
+            generated_values[custom_item["base_name"]] = custom_item["value"]
+            generated_values[stem] = custom_item["value"]
+
+        ITEM_VALUES = generated_values
+        _values_cache_time = current_time
+
+        logger.debug(f"[Touchi] 自动生成完成，共{len(generated_values)}个物品价值映射")
+
+    except Exception as e:
+        logger.error(f"[Touchi] 自动生成物品映射时出错: {e}")
+        if not ITEM_VALUES:
+            ITEM_VALUES = {
+                "blue_1x1_default": 10000,
+                "purple_1x1_default": 50000,
+                "gold_1x1_default": 100000,
+                "red_1x1_default": 500000
+            }
+
+    return ITEM_VALUES
+
+
+# 在模块加载时自动生成映射
+generate_item_values()
+
+
+def get_item_value(item_name):
+    """获取物品价值，兼容带价格后缀和不带价格后缀的名称。"""
+    values = generate_item_values()
+    if item_name in values:
+        return values[item_name]
+    normalized = normalize_item_base_name(item_name)
+    if normalized in values:
+        return values[normalized]
+    # 如果名称本身带末尾数字价格，兜底解析
+    stem = os.path.splitext(os.path.basename(str(item_name)))[0]
+    parts = stem.split('_')
+    if len(parts) >= 4 and parts[-1].isdigit():
+        parsed_price = int(parts[-1])
+        if parsed_price > 0:
+            return parsed_price
+        return _fallback_price_for_builtin(parts[0].lower(), parts[1])
+    if len(parts) >= 2 and parts[0].lower() in ("blue", "purple", "gold", "red"):
+        return _fallback_price_for_builtin(parts[0].lower(), parts[1])
+    return 1000
+
+
 def load_items():
     global _items_cache, _items_cache_time
-    import time
-    
+
     current_time = time.time()
-    # 检查缓存是否有效
     if _items_cache is not None and (current_time - _items_cache_time) < CACHE_DURATION:
         return _items_cache
-    
-    items = []
-    valid_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp')  # 使用元组提高性能
-    
+
+    # 确保价值映射已刷新
+    generate_item_values()
+
+    items_by_base = {}
+    valid_extensions = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp')
+
     def process_items_from_dir(directory):
         """处理指定目录中的物品文件"""
         if not os.path.exists(directory):
             return
-            
+
         for filename in os.listdir(directory):
             if not filename.lower().endswith(valid_extensions):
                 continue
-                
+
             file_path = os.path.join(directory, filename)
             if not os.path.isfile(file_path):
                 continue
-                
-            parts = os.path.splitext(filename)[0].split('_')
-            
-            # 判断是否为新物资格式（等级_大小_名称_价格）
+
+            stem = os.path.splitext(filename)[0]
+            parts = stem.split('_')
+
             if len(parts) >= 4 and parts[-1].isdigit():
-                # 新物资格式：等级_大小_名称_价格
                 level = parts[0].lower()
                 size = parts[1]
-                # 物品名称为除了等级、大小和价格之外的部分
                 name_parts = parts[2:-1]
                 item_name = '_'.join(name_parts)
-                # 构建基础名称（用于查找价值）
                 item_base_name = f"{level}_{size}_{item_name}"
             else:
-                # 原有格式：等级_大小_名称
                 level = parts[0].lower() if len(parts) >= 2 else "purple"
                 size = parts[1] if len(parts) >= 2 else "1x1"
-                item_base_name = os.path.splitext(filename)[0]
-            
+                item_base_name = stem
+
             width, height = get_size(size)
             item_value = get_item_value(item_base_name)
-            
-            items.append({
-                "path": file_path, "level": level, "size": size,
-                "grid_width": width, "grid_height": height,
-                "base_name": item_base_name, "value": item_value,
-                "name": f"{item_base_name} (价值: {item_value:,})"
-            })
-    
+
+            items_by_base[item_base_name] = {
+                "path": file_path,
+                "level": level,
+                "size": size,
+                "grid_width": width,
+                "grid_height": height,
+                "base_name": item_base_name,
+                "value": item_value,
+                "rarity": "ultra_rare" if item_base_name in ULTRA_RARE_ITEMS else ("rare" if item_base_name in RARE_ITEMS else "normal"),
+                "drop_weight": 1.0,
+                "is_custom": False,
+                "name": f"{item_base_name} (价值: {item_value:,})",
+            }
+
     try:
-        # 处理原有items文件夹
         process_items_from_dir(items_dir)
-        
-        # 处理新的xinwuzi文件夹
         process_items_from_dir(xinwuzi_dir)
-        
+
+        # 加载管理员自定义物品
+        for custom_item in _load_custom_items_metadata():
+            items_by_base[custom_item["base_name"]] = custom_item
+
     except Exception as e:
-        print(f"Error loading items: {e}")
+        logger.error(f"Error loading items: {e}")
         return []
-    
-    # 更新缓存
+
+    items = list(items_by_base.values())
     _items_cache = items
     _items_cache_time = current_time
     return items
@@ -347,19 +460,21 @@ def create_safe_layout(items, menggong_mode=False, grid_size=2, auto_mode=False,
     for item in items:
         base_chance = level_chances.get(item["level"], 0)
         item_name = item["base_name"]
-        
+        rarity = item.get("rarity")
+        drop_weight = float(item.get("drop_weight", 1.0))
+
         # 调整稀有物品概率
-        if item_name in ULTRA_RARE_ITEMS:
+        if rarity == "ultra_rare" or item_name in ULTRA_RARE_ITEMS:
             # 超稀有物品：红色物资的百分之一概率
             red_base_chance = level_chances.get("red", 0.05)
-            final_chance = red_base_chance / 100
-        elif item_name in RARE_ITEMS:
+            final_chance = (red_base_chance / 100) * drop_weight
+        elif rarity == "rare" or item_name in RARE_ITEMS:
             # 稀有物品：原概率的三分之一
-            final_chance = base_chance / 3
+            final_chance = (base_chance / 3) * drop_weight
         else:
-            final_chance = base_chance
-            
-        if random.random() <= final_chance:
+            final_chance = base_chance * drop_weight
+
+        if random.random() <= min(1.0, max(0.0, final_chance)):
             selected_items.append(item)
     
     # Limit number of items
@@ -394,6 +509,8 @@ def create_safe_layout(items, menggong_mode=False, grid_size=2, auto_mode=False,
     
     # 确保region不超过grid_size
     region_options = [(w, h) for w, h in region_options if w <= grid_size and h <= grid_size]
+    if not region_options:
+        region_options = [(grid_size, grid_size)]
     
     weights = [1] * len(region_options)
     region_width, region_height = random.choices(region_options, weights=weights, k=1)[0]
@@ -461,7 +578,7 @@ def render_safe_layout_gif(placed_items, start_x, start_y, region_width, region_
                 item_img.thumbnail((inner_width, inner_height), Image.LANCZOS)
                 item_images[i] = item_img.copy()
         except Exception as e:
-            print(f"Error loading item image: {item['path']}, error: {e}")
+            logger.error(f"Error loading item image: {item['path']}, error: {e}")
             item_images[i] = None
     
     # 根据物品级别设置转圈时长
@@ -836,7 +953,7 @@ def cleanup_old_images(keep_recent=2):
         for old_file in image_files[keep_recent:]:
             os.remove(old_file)
     except Exception as e:
-        print(f"Error cleaning up old images: {e}")
+        logger.error(f"Error cleaning up old images: {e}")
 
 def cleanup_old_gifs(keep_recent=2):
     try:
@@ -845,53 +962,30 @@ def cleanup_old_gifs(keep_recent=2):
         for old_file in gif_files[keep_recent:]:
             os.remove(old_file)
     except Exception as e:
-        print(f"Error cleaning up old GIFs: {e}")
+        logger.error(f"Error cleaning up old GIFs: {e}")
 
-def generate_safe_image(menggong_mode=False, grid_size=2, time_multiplier=1.0,
-                        gif_scale=0.7, optimize_size=False, enable_static_image=False,
-                        custom_normal_rates=None, custom_menggong_rates=None):
-    """
-    Generate a safe GIF animation and return the image path and list of placed items.
 
-    Args:
-        menggong_mode (bool): Whether to use menggong mode
-        grid_size (int): Size of the grid
-        time_multiplier (float): Time multiplier for animation
-        gif_scale (float): Scale factor for the final GIF size (1.0 = original size, 0.5 = half size, 2.0 = double size)
-        optimize_size (bool): Whether to optimize GIF file size (reduces colors and enables compression, may affect quality)
-        enable_static_image (bool): Whether to generate static image (only last frame) instead of GIF animation
-        custom_normal_rates (dict): Custom drop rates for normal mode (optional)
-        custom_menggong_rates (dict): Custom drop rates for menggong mode (optional)
-
-    Returns:
-        tuple: (output_path, placed_items)
-    """
-    items = load_items()
+def render_placed_items_output(placed_items, grid_size=2, gif_scale=0.7,
+                               optimize_size=False, enable_static_image=False):
+    """将已布局的物品渲染为最终 GIF 或静态 PNG，并返回 (output_path, placed_items)。"""
     expressions = load_expressions()
+    if not expressions:
+        logger.error("Error: Missing image resources in expressions folder.")
+        return None, placed_items
 
-    if not items or not expressions:
-        print("Error: Missing image resources in items or expressions folders.")
-        return None, []
-
-    placed_items, start_x, start_y, region_width, region_height = create_safe_layout(
-        items, menggong_mode, grid_size, auto_mode=False, time_multiplier=time_multiplier,
-        custom_normal_rates=custom_normal_rates, custom_menggong_rates=custom_menggong_rates
-    )
-
-    # ============ ① 一体化写法：直接拿帧序列 + 总帧数 ============
     safe_frames, total_frames = render_safe_layout_gif(
-        placed_items, start_x, start_y, region_width, region_height, grid_size
+        placed_items, 0, 0, grid_size, grid_size, grid_size
     )
+    if not safe_frames:
+        return None, placed_items
 
     highest_level = get_highest_level(placed_items)
-    total_value = sum(placed["item"]["value"] for placed in placed_items)
+    total_value = sum(placed["item"].get("value", 0) for placed in placed_items)
     has_gold_items = any(placed["item"]["level"] == "gold" for placed in placed_items)
 
-    # 静态图终点：最后一帧（留 5 帧缓冲可自己调）
-    static_frame_index = max(0, total_frames - 1 - 5) if total_frames > 5 else max(0, total_frames - 1)
+    # 静态图终点：最后一帧（确保所有物品已完成转圈搜索）
+    static_frame_index = max(0, total_frames - 1)
 
-    # 表情选择逻辑
-    expression_map = {"gold": "happy", "red": "eat"}
     if highest_level == "red":
         final_expression = "eat"
     elif highest_level == "gold":
@@ -904,27 +998,42 @@ def generate_safe_image(menggong_mode=False, grid_size=2, time_multiplier=1.0,
     eating_path = expressions.get("eating")
     final_expr_path = expressions.get(final_expression)
     if not eating_path or not final_expr_path:
-        return None, []
+        return None, placed_items
 
     try:
-        expression_size = grid_size * 100          # 与格子对齐
-        # 预加载 eating.gif 所有帧
-        eating_frames = []
-        with Image.open(eating_path) as eating_gif:
-            for idx in range(eating_gif.n_frames):
-                eating_gif.seek(idx)
-                frame = eating_gif.convert("RGBA").resize((expression_size, expression_size), Image.LANCZOS)
-                eating_frames.append(frame.copy())
+        expression_size = grid_size * 100
+        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
 
-        # 加载最终表情
-        with Image.open(final_expr_path).convert("RGBA") as final_expr_img:
-            final_expr_img = final_expr_img.resize((expression_size, expression_size), Image.LANCZOS)
+        with Image.open(final_expr_path).convert("RGBA") as final_expr_raw:
+            final_expr_img = final_expr_raw.resize((expression_size, expression_size), Image.LANCZOS)
 
-            # 合成每一帧
+            if enable_static_image:
+                output_path = os.path.join(output_dir, f"safe_{timestamp}.png")
+                safe_frame = safe_frames[static_frame_index]
+                static_img = Image.new("RGB", (expression_size + safe_frame.width, safe_frame.height), (50, 50, 50))
+                if final_expr_img.mode == 'RGBA':
+                    static_img.paste(final_expr_img, (0, 0), final_expr_img)
+                else:
+                    static_img.paste(final_expr_img, (0, 0))
+                static_img.paste(safe_frame, (expression_size, 0))
+
+                if gif_scale != 1.0:
+                    new_size = (int(static_img.width * gif_scale), int(static_img.height * gif_scale))
+                    static_img = static_img.resize(new_size, Image.LANCZOS)
+                static_img.save(output_path, 'PNG')
+                cleanup_old_images(keep_recent=10)
+                return output_path, placed_items
+
+            eating_frames = []
+            with Image.open(eating_path) as eating_gif:
+                for idx in range(eating_gif.n_frames):
+                    eating_gif.seek(idx)
+                    frame = eating_gif.convert("RGBA").resize((expression_size, expression_size), Image.LANCZOS)
+                    eating_frames.append(frame.copy())
+
             final_frames = []
             for idx, safe_frame in enumerate(safe_frames):
                 canvas = Image.new("RGB", (expression_size + safe_frame.width, safe_frame.height), (50, 50, 50))
-                # 第一帧放最终表情，其余放 eating 循环
                 expr = final_expr_img if idx == 0 else eating_frames[(idx - 1) % len(eating_frames)]
                 if expr.mode == 'RGBA':
                     canvas.paste(expr, (0, 0), expr)
@@ -939,55 +1048,53 @@ def generate_safe_image(menggong_mode=False, grid_size=2, time_multiplier=1.0,
                     canvas = canvas.convert('P', palette=Image.ADAPTIVE, colors=128)
                 final_frames.append(canvas)
 
-    except Exception as e:
-        print(f"Error creating final GIF: {e}")
-        return None, []
-
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-
-    # ================= ② 静态 PNG 分支 =================
-    if enable_static_image:
-        output_path = os.path.join(output_dir, f"safe_{timestamp}.png")
-        safe_frame = safe_frames[static_frame_index]          # 用计算好的终点帧
-        static_img = Image.new("RGB", (expression_size + safe_frame.width, safe_frame.height), (50, 50, 50))
-        if final_expr_img.mode == 'RGBA':
-            static_img.paste(final_expr_img, (0, 0), final_expr_img)
-        else:
-            static_img.paste(final_expr_img, (0, 0))
-        static_img.paste(safe_frame, (expression_size, 0))
-
-        if gif_scale != 1.0:
-            new_size = (int(static_img.width * gif_scale), int(static_img.height * gif_scale))
-            static_img = static_img.resize(new_size, Image.LANCZOS)
-        static_img.save(output_path, 'PNG')
-        cleanup_old_images()          # 清理旧 PNG
-        return output_path, placed_items
-
-    # ================= ③ GIF 分支
-    else:
-        # GIF动画模式
         output_path = os.path.join(output_dir, f"safe_{timestamp}.gif")
-        
-        # 保存GIF动画
         if final_frames:
-            # 根据optimize_size参数设置保存选项
             save_kwargs = {
                 'save_all': True,
                 'append_images': final_frames[1:],
-                'duration': 150,  # 每帧150毫秒
-                'loop': 0  # 无限循环
+                'duration': 150,
+                'loop': 0
             }
-            
             if optimize_size:
-                # 启用优化选项以减少文件大小
                 save_kwargs.update({
-                    'optimize': True,  # 启用优化
-                    'disposal': 2,     # 恢复到背景色
-                    'transparency': 0  # 设置透明色索引
+                    'optimize': True,
+                    'disposal': 2,
+                    'transparency': 0
                 })
-            
             final_frames[0].save(output_path, **save_kwargs)
-        
-        cleanup_old_gifs()  # 清理旧的GIF文件
-    
-    return output_path, placed_items
+            cleanup_old_gifs(keep_recent=10)
+            return output_path, placed_items
+
+        return None, placed_items
+
+    except Exception as e:
+        logger.error(f"Error creating final safe image: {e}")
+        return None, placed_items
+
+
+def generate_safe_image(menggong_mode=False, grid_size=2, time_multiplier=1.0,
+                        gif_scale=0.7, optimize_size=False, enable_static_image=False,
+                        custom_normal_rates=None, custom_menggong_rates=None):
+    """
+    Generate a safe GIF animation or static PNG and return the image path and list of placed items.
+    """
+    items = load_items()
+    expressions = load_expressions()
+
+    if not items or not expressions:
+        logger.error("Error: Missing image resources in items or expressions folders.")
+        return None, []
+
+    placed_items, start_x, start_y, region_width, region_height = create_safe_layout(
+        items, menggong_mode, grid_size, auto_mode=False, time_multiplier=time_multiplier,
+        custom_normal_rates=custom_normal_rates, custom_menggong_rates=custom_menggong_rates
+    )
+
+    return render_placed_items_output(
+        placed_items,
+        grid_size=grid_size,
+        gif_scale=gif_scale,
+        optimize_size=optimize_size,
+        enable_static_image=enable_static_image,
+    )

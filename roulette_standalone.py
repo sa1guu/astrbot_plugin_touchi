@@ -39,8 +39,12 @@ class RouletteWheel:
         self.output_dir = output_dir
         os.makedirs(output_dir, exist_ok=True)
         
-        # 字体加载状态标志
+        # 字体加载状态标志与缓存
         self.font_loaded = False
+        self._font_cache = {}
+        self._resolved_font_path = None
+        self._resolved_font_supports_cjk = None
+        self.use_fallback_english = False
         
         # 地图难度映射关系
         self.map_difficulty_constraints = {
@@ -99,48 +103,127 @@ class RouletteWheel:
         
         self.total_frames = 60  # 减少帧数，只用PIL生成静态图片序列
         
-    def get_font(self, size=12):
-        """获取字体，优先使用内置中文字体"""
-        # 获取插件根目录（main.py所在目录）
+    @staticmethod
+    def _font_supports_cjk(font) -> bool:
+        """检测字体是否真正包含中文字符字形，避免 DejaVuSans/Arial 等西文字体渲染成豆腐块 □□。"""
+        try:
+            m1 = font.getmask("零")
+            m2 = font.getmask("大")
+            m3 = font.getmask("中")
+            if not m1.size[0] or not m2.size[0] or not m3.size[0]:
+                return False
+            b1 = bytes(m1)
+            b2 = bytes(m2)
+            b3 = bytes(m3)
+            # 若字体缺失中文，三个不同汉字都会回退到同一个 .notdef 方框字形
+            return not (b1 == b2 == b3)
+        except Exception:
+            return False
+
+    def _resolve_font_path(self):
+        """解析并缓存最优字体路径（优先验证 CJK 支持）。"""
+        if self._resolved_font_supports_cjk is not None:
+            return self._resolved_font_path, self._resolved_font_supports_cjk
+
         plugin_root = os.path.dirname(os.path.abspath(__file__))
         builtin_font_path = os.path.join(plugin_root, "NotoSansSC-Regular.ttf")
-        
-        font_paths = [
-            # 内置字体（优先）
+
+        # 优先检测所有支持中文的字体路径
+        cjk_font_paths = [
             builtin_font_path,
-            # Windows 系统字体
-            "C:/Windows/Fonts/msyh.ttc",  # 微软雅黑
-            "C:/Windows/Fonts/simhei.ttf",  # 黑体
-            "C:/Windows/Fonts/simsun.ttc",  # 宋体
-            "C:/Windows/Fonts/simkai.ttf",  # 楷体
-            "C:/Windows/Fonts/simfang.ttf",  # 仿宋
-            # Linux 系统字体
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            # Windows 中文字体
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/msyhbd.ttc",
+            "C:/Windows/Fonts/simhei.ttf",
+            "C:/Windows/Fonts/simsun.ttc",
+            "C:/Windows/Fonts/simkai.ttf",
+            "C:/Windows/Fonts/simfang.ttf",
+            # Linux / Docker 常见中文字体路径
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
             "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
             "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-            # macOS 系统字体
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+            "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+            "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+            "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+            # macOS 中文字体
             "/System/Library/Fonts/PingFang.ttc",
             "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
             "/System/Library/Fonts/Arial Unicode.ttf",
-            # 通用字体
-            "arial.ttf",
-            "Arial.ttf"
         ]
-        
-        for font_path in font_paths:
+
+        for font_path in cjk_font_paths:
+            if not os.path.isfile(font_path):
+                continue
+            try:
+                test_font = ImageFont.truetype(font_path, 16)
+                if self._font_supports_cjk(test_font):
+                    self._resolved_font_path = font_path
+                    self._resolved_font_supports_cjk = True
+                    self.use_fallback_english = False
+                    self.font_loaded = True
+                    logger.info(f"成功加载中文字体: {font_path}")
+                    return font_path, True
+            except Exception:
+                continue
+
+        # 未找到支持中文的字体，启用英文回退文本并加载西文字体，彻底避免渲染出 □□
+        latin_font_paths = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "C:/Windows/Fonts/arial.ttf",
+            "arial.ttf",
+            "Arial.ttf",
+        ]
+        for font_path in latin_font_paths:
+            try:
+                ImageFont.truetype(font_path, 16)
+                self._resolved_font_path = font_path
+                self._resolved_font_supports_cjk = False
+                self.use_fallback_english = True
+                logger.warning(f"未找到可用中文字体，已切换英文文本回退模式并使用字体: {font_path}")
+                return font_path, False
+            except Exception:
+                continue
+
+        self._resolved_font_path = None
+        self._resolved_font_supports_cjk = False
+        self.use_fallback_english = True
+        logger.warning("所有字体加载失败，使用默认字体并启用英文文本回退模式")
+        return None, False
+
+    def get_font(self, size=12):
+        """获取指定字号的字体（带缓存，避免每帧重复从磁盘读取字体文件）。"""
+        if size in self._font_cache:
+            return self._font_cache[size]
+
+        font_path, _ = self._resolve_font_path()
+        font = None
+        if font_path:
             try:
                 font = ImageFont.truetype(font_path, size)
-                if font_path == builtin_font_path and not self.font_loaded:
-                    logger.info(f"成功加载内置字体: {font_path}")
-                    self.font_loaded = True
-                return font
-            except Exception as e:
-                continue
-        
-        # 如果所有字体都加载失败，使用默认字体并警告
-        logger.warning("所有中文字体加载失败，使用默认字体（可能出现乱码）")
-        return ImageFont.load_default()
+            except Exception:
+                font = None
+        if font is None:
+            try:
+                font = ImageFont.load_default(size=size)
+            except TypeError:
+                font = ImageFont.load_default()
+
+        self._font_cache[size] = font
+        return font
+
+    def format_display_text(self, text: str) -> str:
+        """根据当前字体是否支持中文决定直接渲染中文或使用英文回退，防止出现 □□。"""
+        self._resolve_font_path()
+        if self.use_fallback_english:
+            return self.get_fallback_text(text)
+        return text
     
     def get_fallback_text(self, chinese_text):
         """获取备用英文文本（当字体无法显示中文时）"""
@@ -219,9 +302,7 @@ class RouletteWheel:
             text_y = center_y + text_radius * math.sin(text_angle)
             
             font = self.get_font(9)
-            
-            # 使用内置字体，不需要备用英文
-            display_text = item
+            display_text = self.format_display_text(item)
             
             # 计算文字边界框
             bbox = draw.textbbox((0, 0), display_text, font=font)
@@ -268,11 +349,12 @@ class RouletteWheel:
         
         # 绘制标题
         title_font = self.get_font(12)
-        title_bbox = draw.textbbox((0, 0), config["title"], font=title_font)
+        title_text = self.format_display_text(config["title"])
+        title_bbox = draw.textbbox((0, 0), title_text, font=title_font)
         title_width = title_bbox[2] - title_bbox[0]
         draw.text(
             (center_x - title_width // 2, 5),
-            config["title"], fill="#2C2C54", font=title_font
+            title_text, fill="#2C2C54", font=title_font
         )
         
         return img, current_result
@@ -451,7 +533,9 @@ class RouletteWheel:
                     result_font = self.get_font(14)
                     
                     # 绘制实时结果文字
-                    result_text = f"→ {current_result}"
+                    display_result = self.format_display_text(current_result)
+                    arrow_prefix = "-> " if self.use_fallback_english else "→ "
+                    result_text = f"{arrow_prefix}{display_result}"
                     result_bbox = draw.textbbox((0, 0), result_text, font=result_font)
                     result_width = result_bbox[2] - result_bbox[0]
                     result_height = result_bbox[3] - result_bbox[1]
@@ -474,7 +558,7 @@ class RouletteWheel:
                 frames.append(canvas)
             
             # 保存为GIF（使用PIL的save方法）
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             gif_path = os.path.join(self.output_dir, f"roulette_{timestamp}.gif")
             
             # 使用PIL保存GIF

@@ -1,4 +1,3 @@
-import requests
 from typing import List, Dict, Optional, Callable, Union
 import re
 import asyncio
@@ -7,6 +6,12 @@ import json
 import os
 import sys
 import logging
+import httpx
+
+try:
+    import requests
+except ImportError:
+    requests = None
 
 # 独立运行的日志配置
 class Logger:
@@ -82,117 +87,92 @@ class YuafengSJZApi:
         return {}
 
     async def _try_main_api(self) -> Dict:
-        """尝试主API"""
-        import requests
-        
-        # 首先尝试JSON格式
-        try:
-            response = requests.get(
-                self.base_url,
-                params={'type': 'json'},
-                timeout=self.timeout
-            )
-            response.raise_for_status()
-            api_data = response.json()
-            
-            # 检查API返回的状态
-            if api_data.get('code') != 0 or api_data.get('status') != 'success':
-                error_msg = api_data.get('msg', 'API返回错误')
-                logger.warning(f"JSON API返回错误: {error_msg}")
-                raise Exception(f"API错误: {error_msg}")
-            
-            # 提取数据
-            data = api_data.get('data', {})
-            items = data.get('items', [])
-            
-            if items:
-                logger.info(f"主API成功获取到 {len(items)} 个密码数据")
-                return self._parse_json_data(data)
-            else:
-                logger.warning("主API返回的数据为空，尝试文本格式")
-                raise Exception("JSON数据为空")
-                
-        except (requests.exceptions.JSONDecodeError, Exception) as e:
-            # 如果JSON格式失败，尝试文本格式
-            logger.info("尝试获取文本格式的密码数据...")
-            response = requests.get(self.base_url, timeout=self.timeout)
-            response.raise_for_status()
-            text_data = response.text
-            
-            if "未获取到有效密码信息" in text_data:
-                logger.warning("主API返回：未获取到有效密码信息")
-                raise Exception("无有效数据")
-            else:
-                # 尝试解析文本格式
+        """尝试主API（使用异步 httpx，避免阻塞事件循环及缺少 requests 依赖）"""
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+            try:
+                response = await client.get(self.base_url, params={'type': 'json'})
+                response.raise_for_status()
+                api_data = response.json()
+
+                if api_data.get('code') != 0 or api_data.get('status') != 'success':
+                    error_msg = api_data.get('msg', 'API返回错误')
+                    logger.warning(f"JSON API返回错误: {error_msg}")
+                    raise Exception(f"API错误: {error_msg}")
+
+                data = api_data.get('data', {})
+                items = data.get('items', [])
+
+                if items:
+                    logger.info(f"主API成功获取到 {len(items)} 个密码数据")
+                    return self._parse_json_data(data)
+                else:
+                    logger.warning("主API返回的数据为空，尝试文本格式")
+                    raise Exception("JSON数据为空")
+
+            except Exception:
+                logger.info("尝试获取文本格式的密码数据...")
+                response = await client.get(self.base_url)
+                response.raise_for_status()
+                text_data = response.text
+
+                if "未获取到有效密码信息" in text_data:
+                    logger.warning("主API返回：未获取到有效密码信息")
+                    raise Exception("无有效数据")
                 return self._parse_text_data(text_data)
 
     async def _try_backup_api(self) -> Dict:
         """尝试备用API"""
-        import requests
-        
         try:
             headers = {'Authorization': self.backup_token}
-            response = requests.get(
-                self.backup_api_url,
-                headers=headers,
-                timeout=self.timeout
-            )
-            response.raise_for_status()
-            api_data = response.json()
-            
-            # 检查API返回的状态
+            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+                response = await client.get(self.backup_api_url, headers=headers)
+                response.raise_for_status()
+                api_data = response.json()
+
             if api_data.get('code') != 200:
                 error_msg = api_data.get('msg', '备用API返回错误')
                 logger.warning(f"备用API返回错误: {error_msg}")
                 raise Exception(f"备用API错误: {error_msg}")
-            
-            # 提取数据
+
             items = api_data.get('data', [])
-            
+
             if items:
                 logger.info(f"备用API成功获取到 {len(items)} 个密码数据")
                 return self._parse_backup_api_data(api_data)
             else:
                 logger.warning("备用API返回的数据为空")
                 raise Exception("备用API无数据")
-                
+
         except Exception as e:
             logger.error(f"备用API请求失败: {e}")
             raise
 
     async def _try_tmini_api(self) -> Dict:
         """尝试tmini API"""
-        import requests
-        
         try:
-            response = requests.get(
-                self.tmini_api_url,
-                params={
-                    'ckey': self.tmini_api_key,
-                    'type': 'json'
-                },
-                timeout=self.timeout
-            )
-            response.raise_for_status()
-            api_data = response.json()
-            
-            # 检查API返回的状态
+            async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+                response = await client.get(
+                    self.tmini_api_url,
+                    params={'ckey': self.tmini_api_key, 'type': 'json'}
+                )
+                response.raise_for_status()
+                api_data = response.json()
+
             if api_data.get('status') != 'success':
                 error_msg = api_data.get('message', 'tmini API返回错误')
                 logger.warning(f"tmini API返回错误: {error_msg}")
                 raise Exception(f"tmini API错误: {error_msg}")
-            
-            # 提取数据
+
             data = api_data.get('data', {})
             items = data.get('passwords', [])
-            
+
             if items:
                 logger.info(f"tmini API成功获取到 {len(items)} 个密码数据")
                 return self._parse_tmini_api_data(api_data)
             else:
                 logger.warning("tmini API返回的数据为空")
                 raise Exception("tmini API无数据")
-                
+
         except Exception as e:
             logger.error(f"tmini API请求失败: {e}")
             raise
@@ -443,9 +423,6 @@ class MimaCache:
                 
             logger.info(f"密码TXT文件已保存到: {self.txt_file}")
             
-            # 下载并保存图片
-            self._download_and_save_images(data)
-            
         except Exception as e:
             logger.error(f"保存密码TXT文件出错: {e}")
     
@@ -488,7 +465,7 @@ class MimaCache:
                 for i, url in enumerate(image_urls):
                     try:
                         # 下载图片
-                        response = requests.get(url, timeout=10)
+                        response = httpx.get(url, timeout=10.0, follow_redirects=True)
                         response.raise_for_status()
                         
                         # 确定文件扩展名
@@ -871,6 +848,7 @@ def get_mima_from_txt() -> Optional[str]:
             current_date = None
             current_location = None
             current_image_count = 0
+            parsed_count = 0
             
             for line in lines:
                 line = line.strip()
@@ -897,12 +875,17 @@ def get_mima_from_txt() -> Optional[str]:
                     message_lines.append(f"📍 {current_map}")
                     message_lines.append(f"🔑 密码: {current_password}")
                     message_lines.append("")
+                    parsed_count += 1
                     
                     # 重置当前条目数据
                     current_map = current_password = current_date = None
                     current_location = None
                     current_image_count = 0
             
+            if parsed_count == 0:
+                logger.warning("TXT缓存中未解析到有效密码条目，将回退到网络获取")
+                return None
+
             # 添加提示信息
             current_time = datetime.now().strftime("%H:%M:%S")
             current_date = datetime.now().strftime("%Y-%m-%d")
@@ -933,22 +916,22 @@ def test_plugin_environment():
     """
     try:
         # 测试基本导入
-        import requests
+        import httpx
         import asyncio
-        print("✓ 基本模块导入成功")
+        print("基本模块导入成功")
         
         # 测试异步环境
         try:
             loop = asyncio.get_event_loop()
-            print("✓ 事件循环获取成功")
-        except:
+            print("事件循环获取成功")
+        except Exception:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
-            print("✓ 新事件循环创建成功")
+            print("新事件循环创建成功")
             
         return True
     except Exception as e:
-        print(f"✗ 环境测试失败: {e}")
+        print(f"环境测试失败: {e}")
         return False
 
 
